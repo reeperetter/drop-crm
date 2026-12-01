@@ -1,0 +1,10 @@
+[project]
+name = "drop-crm-android"
+version = "0.1.0"
+description = "Android CRM for OLX + dropt.in.ua backed by Aiven PostgreSQL"
+requires-python = ">=3.11"
+dependencies = [
+    "flet==1.0.4",
+    "pg8000>=1.31.0",
+    "python-dotenv>=1.0.0",
+]

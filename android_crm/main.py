@@ -1,12 +1,13 @@
 import os
 import re
+import ssl
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
 
 import flet as ft
-import psycopg
+import pg8000.dbapi
 from dotenv import load_dotenv
-from psycopg.rows import dict_row
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -98,14 +99,44 @@ def in_period(created_at: str, mode: str) -> bool:
     return start <= rec_d <= today
 
 
+def _rows_to_dicts(cursor) -> list[dict]:
+    if not cursor.description:
+        return []
+    cols = [col[0] for col in cursor.description]
+    return [dict(zip(cols, row)) for row in cursor.fetchall()]
+
+
 class PgClient:
     def __init__(self, dsn: str, schema: str = "drop_crm") -> None:
         self.dsn = normalize_dsn(dsn)
         self.schema = sanitize_schema(schema)
 
-    def connect(self) -> psycopg.Connection:
-        conn = psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=10)
-        with conn.cursor() as cur:
+    def _connect_raw(self):
+        parsed = urlparse(self.dsn)
+        if not parsed.hostname:
+            raise ValueError("Некоректний DATABASE_URL: відсутній хост")
+
+        query = parse_qs(parsed.query)
+        ssl_mode = (query.get("sslmode", [""])[0] or "").lower()
+        use_ssl = ssl_mode in ("require", "verify-ca", "verify-full", "prefer", "allow") or (
+            "aivencloud.com" in parsed.hostname
+        )
+        ssl_ctx = ssl.create_default_context() if use_ssl else None
+
+        return pg8000.dbapi.connect(
+            user=unquote(parsed.username or ""),
+            password=unquote(parsed.password or ""),
+            host=parsed.hostname,
+            port=parsed.port or 5432,
+            database=(parsed.path or "/defaultdb").lstrip("/") or "defaultdb",
+            ssl_context=ssl_ctx,
+            timeout=10,
+        )
+
+    def connect(self):
+        conn = self._connect_raw()
+        cur = conn.cursor()
+        try:
             cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema};")
             cur.execute(f"SET search_path TO {self.schema}, public;")
             cur.execute(
@@ -147,105 +178,132 @@ class PgClient:
                 );
                 """
             )
-        conn.commit()
+            conn.commit()
+        finally:
+            cur.close()
         return conn
 
     def fetch_all(self) -> tuple[list[dict], list[dict], list[dict]]:
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM orders ORDER BY id DESC")
-                orders = [dict(r) for r in cur.fetchall()]
-                cur.execute("SELECT * FROM products ORDER BY id DESC")
-                products = [dict(r) for r in cur.fetchall()]
-                cur.execute("SELECT * FROM expenses ORDER BY id DESC")
-                expenses = [dict(r) for r in cur.fetchall()]
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(f"SELECT * FROM {self.schema}.orders ORDER BY id DESC")
+            orders = _rows_to_dicts(cur)
+            cur.execute(f"SELECT * FROM {self.schema}.products ORDER BY id DESC")
+            products = _rows_to_dicts(cur)
+            cur.execute(f"SELECT * FROM {self.schema}.expenses ORDER BY id DESC")
+            expenses = _rows_to_dicts(cur)
+        finally:
+            cur.close()
+            conn.close()
         return orders, products, expenses
 
     def insert_order(self, d: dict) -> None:
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """INSERT INTO orders (
-                        created_at, product_id, product_name, sku, qty, delivery_type,
-                        status, ttn, drop_order_id, client_info, drop_price, sell_price,
-                        olx_fee, prepayment, return_loss, net_profit, notes
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (
-                        datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        d.get("product_id"),
-                        d["product_name"],
-                        d["sku"],
-                        d["qty"],
-                        d["delivery_type"],
-                        d["status"],
-                        d["ttn"],
-                        d["drop_order_id"],
-                        d["client_info"],
-                        d["drop_price"],
-                        d["sell_price"],
-                        d["olx_fee"],
-                        d["prepayment"],
-                        d["return_loss"],
-                        d["net_profit"],
-                        d["notes"],
-                    ),
-                )
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                f"""INSERT INTO {self.schema}.orders (
+                    created_at, product_id, product_name, sku, qty, delivery_type,
+                    status, ttn, drop_order_id, client_info, drop_price, sell_price,
+                    olx_fee, prepayment, return_loss, net_profit, notes
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    d.get("product_id"),
+                    d["product_name"],
+                    d["sku"],
+                    d["qty"],
+                    d["delivery_type"],
+                    d["status"],
+                    d["ttn"],
+                    d["drop_order_id"],
+                    d["client_info"],
+                    d["drop_price"],
+                    d["sell_price"],
+                    d["olx_fee"],
+                    d["prepayment"],
+                    d["return_loss"],
+                    d["net_profit"],
+                    d["notes"],
+                ),
+            )
             conn.commit()
+        finally:
+            cur.close()
+            conn.close()
 
     def update_order_status(self, order_id: int, new_status: str, ttn: str) -> None:
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
-                row = cur.fetchone()
-                if not row:
-                    return
-                net = calc_order_profit(
-                    status=new_status,
-                    delivery_type=row["delivery_type"],
-                    qty=int(row["qty"]),
-                    drop_price=float(row["drop_price"]),
-                    sell_price=float(row["sell_price"]),
-                    olx_fee=float(row["olx_fee"]),
-                    prepayment=float(row["prepayment"]),
-                    return_loss=float(row["return_loss"]),
-                )
-                cur.execute(
-                    "UPDATE orders SET status = %s, ttn = %s, net_profit = %s WHERE id = %s",
-                    (new_status, ttn.strip(), net, order_id),
-                )
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(f"SELECT * FROM {self.schema}.orders WHERE id = %s", (order_id,))
+            rows = _rows_to_dicts(cur)
+            if not rows:
+                return
+            row = rows[0]
+            net = calc_order_profit(
+                status=new_status,
+                delivery_type=row["delivery_type"],
+                qty=int(row["qty"]),
+                drop_price=float(row["drop_price"]),
+                sell_price=float(row["sell_price"]),
+                olx_fee=float(row["olx_fee"]),
+                prepayment=float(row["prepayment"]),
+                return_loss=float(row["return_loss"]),
+            )
+            cur.execute(
+                f"UPDATE {self.schema}.orders SET status = %s, ttn = %s, net_profit = %s WHERE id = %s",
+                (new_status, ttn.strip(), net, order_id),
+            )
             conn.commit()
+        finally:
+            cur.close()
+            conn.close()
 
     def insert_product(self, d: dict) -> None:
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO products (sku, name, drop_price, sell_price, notes) VALUES (%s, %s, %s, %s, %s)",
-                    (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"]),
-                )
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                f"INSERT INTO {self.schema}.products (sku, name, drop_price, sell_price, notes) VALUES (%s, %s, %s, %s, %s)",
+                (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"]),
+            )
             conn.commit()
+        finally:
+            cur.close()
+            conn.close()
 
     def insert_expense(self, d: dict) -> None:
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO expenses (created_at, category, amount, description) VALUES (%s, %s, %s, %s)",
-                    (
-                        datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        d["category"],
-                        d["amount"],
-                        d["description"],
-                    ),
-                )
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                f"INSERT INTO {self.schema}.expenses (created_at, category, amount, description) VALUES (%s, %s, %s, %s)",
+                (
+                    datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    d["category"],
+                    d["amount"],
+                    d["description"],
+                ),
+            )
             conn.commit()
+        finally:
+            cur.close()
+            conn.close()
 
     def update_expense(self, exp_id: int, category: str, amount: float, description: str) -> None:
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE expenses SET category = %s, amount = %s, description = %s WHERE id = %s",
-                    (category, amount, description, exp_id),
-                )
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                f"UPDATE {self.schema}.expenses SET category = %s, amount = %s, description = %s WHERE id = %s",
+                (category, amount, description, exp_id),
+            )
             conn.commit()
+        finally:
+            cur.close()
+            conn.close()
 
 
 def main(page: ft.Page) -> None:

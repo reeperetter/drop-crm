@@ -26,7 +26,7 @@ jobs:
 
       - name: Install Flet & dependencies
         run: |
-          uv pip install --system "flet==1.0.4" psycopg[binary] python-dotenv
+          uv pip install --system "flet==1.0.4" pg8000 python-dotenv
 
       - name: Build Android APK
         working-directory: android_crm

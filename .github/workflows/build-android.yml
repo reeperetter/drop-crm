@@ -31,7 +31,7 @@ jobs:
       - name: Build Android APK
         working-directory: android_crm
         run: |
-          flet build apk --project "Drop CRM" --org "com.reeperetter.dropcrm"
+          flet build apk --yes --project "Drop CRM" --org "com.reeperetter.dropcrm"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

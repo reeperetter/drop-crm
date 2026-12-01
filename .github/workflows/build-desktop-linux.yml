@@ -11,7 +11,7 @@ on:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,28 +28,37 @@ jobs:
         run: |
           uv pip install --system -e ./desktop_crm pyinstaller
 
-      - name: Build Linux binary with PyInstaller
+      - name: Build Linux app folder with PyInstaller
         run: |
           pyinstaller \
             --noconfirm \
             --clean \
-            --onefile \
+            --onedir \
             --windowed \
             --paths "desktop_crm" \
             --name "drop-crm-linux" \
-            --collect-all PySide6 \
-            --collect-all psycopg \
+            --hidden-import "psycopg" \
+            --hidden-import "dotenv" \
+            --collect-data "psycopg" \
             desktop_crm/desktop_crm/__main__.py
+
+      - name: Create launcher script inside bundle
+        run: |
+          cat <<'EOF' > dist/drop-crm-linux/run.sh
+          #!/usr/bin/env bash
+          set -e
+          cd "$(dirname "$0")"
+          exec ./drop-crm-linux "$@"
+          EOF
+          chmod +x dist/drop-crm-linux/run.sh
+          chmod +x dist/drop-crm-linux/drop-crm-linux
+          if [ -f .env.example ]; then
+            cp .env.example dist/drop-crm-linux/
+          fi
 
       - name: Package release archive
         run: |
-          mkdir -p release_linux
-          cp dist/drop-crm-linux release_linux/
-          chmod +x release_linux/drop-crm-linux
-          if [ -f .env.example ]; then
-            cp .env.example release_linux/
-          fi
-          tar -czf "drop-crm-linux-${{ inputs.tag || 'dev' }}.tar.gz" -C release_linux .
+          tar -czf "drop-crm-linux-${{ inputs.tag || 'dev' }}.tar.gz" -C dist drop-crm-linux
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4

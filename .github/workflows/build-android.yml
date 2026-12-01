@@ -35,7 +35,7 @@ jobs:
         working-directory: android_crm
         run: |
           if [ "${{ inputs.build_mode }}" = "release" ]; then
-            flet build apk --release --project "Drop CRM" --org "com.reeperetter.dropcrm"
+            flet build apk --no-debug --project "Drop CRM" --org "com.reeperetter.dropcrm"
           else
             flet build apk --project "Drop CRM" --org "com.reeperetter.dropcrm"
           fi

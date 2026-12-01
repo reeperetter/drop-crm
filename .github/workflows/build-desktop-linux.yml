@@ -35,10 +35,11 @@ jobs:
             --clean \
             --onefile \
             --windowed \
+            --paths "desktop_crm" \
             --name "drop-crm-linux" \
             --collect-all PySide6 \
             --collect-all psycopg \
-            desktop_crm/__main__.py
+            desktop_crm/desktop_crm/__main__.py
 
       - name: Package release archive
         run: |

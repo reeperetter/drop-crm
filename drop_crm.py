@@ -2,21 +2,28 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "PySide6>=6.7.0",
+#     "psycopg[binary]>=3.2.0",
+#     "python-dotenv>=1.0.0",
 # ]
 # ///
 
 import csv
-import sqlite3
+import os
+import re
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+import psycopg
+from dotenv import load_dotenv
+from psycopg.rows import dict_row
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QDateEdit,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -37,7 +44,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-DB_PATH = Path(__file__).resolve().parent / "drop_crm.db"
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+RAW_SCHEMA = os.getenv("PG_SCHEMA", "drop_crm").strip()
+SCHEMA = RAW_SCHEMA if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", RAW_SCHEMA) else "drop_crm"
 
 ORDER_STATUSES = [
     "Нове (очікує ТТН/аванс)",
@@ -54,65 +65,88 @@ DELIVERY_TYPES = [
     "Повна передоплата",
 ]
 
+PERIOD_MODES = [
+    "За весь час",
+    "За поточний місяць",
+    "За поточний квартал",
+    "За поточний рік",
+    "За обрані дати",
+]
+
+
+def get_database_url() -> str:
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url:
+        raise RuntimeError(
+            f"Не знайдено DATABASE_URL. Створіть файл {BASE_DIR / '.env'} і вкажіть рядок підключення до Aiven PostgreSQL."
+        )
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
+
 
 class Database:
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
+    def __init__(self, dsn: str, schema: str = "drop_crm") -> None:
+        self.dsn = dsn
+        self.schema = schema
         self._init_db()
 
-    def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
+    def connect(self) -> psycopg.Connection:
+        conn = psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=10)
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {self.schema}, public;")
         return conn
 
     def _init_db(self) -> None:
-        with self.connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS products (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    sku TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    drop_price REAL NOT NULL DEFAULT 0,
-                    sell_price REAL NOT NULL DEFAULT 0,
-                    notes TEXT DEFAULT ''
-                );
+        with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=10) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema};")
+                cur.execute(f"SET search_path TO {self.schema};")
+                cur.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {self.schema}.products (
+                        id SERIAL PRIMARY KEY,
+                        sku TEXT NOT NULL DEFAULT '',
+                        name TEXT NOT NULL,
+                        drop_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        sell_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        notes TEXT NOT NULL DEFAULT ''
+                    );
 
-                CREATE TABLE IF NOT EXISTS orders (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at TEXT NOT NULL,
-                    product_id INTEGER,
-                    product_name TEXT NOT NULL,
-                    sku TEXT DEFAULT '',
-                    qty INTEGER NOT NULL DEFAULT 1,
-                    delivery_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    ttn TEXT DEFAULT '',
-                    drop_order_id TEXT DEFAULT '',
-                    client_info TEXT DEFAULT '',
-                    drop_price REAL NOT NULL DEFAULT 0,
-                    sell_price REAL NOT NULL DEFAULT 0,
-                    olx_fee REAL NOT NULL DEFAULT 0,
-                    prepayment REAL NOT NULL DEFAULT 0,
-                    return_loss REAL NOT NULL DEFAULT 0,
-                    net_profit REAL NOT NULL DEFAULT 0,
-                    notes TEXT DEFAULT '',
-                    FOREIGN KEY(product_id) REFERENCES products(id)
-                );
+                    CREATE TABLE IF NOT EXISTS {self.schema}.orders (
+                        id SERIAL PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        product_id INTEGER REFERENCES {self.schema}.products(id) ON DELETE SET NULL,
+                        product_name TEXT NOT NULL,
+                        sku TEXT NOT NULL DEFAULT '',
+                        qty INTEGER NOT NULL DEFAULT 1,
+                        delivery_type TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        ttn TEXT NOT NULL DEFAULT '',
+                        drop_order_id TEXT NOT NULL DEFAULT '',
+                        client_info TEXT NOT NULL DEFAULT '',
+                        drop_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        sell_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        olx_fee DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        prepayment DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        return_loss DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        net_profit DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        notes TEXT NOT NULL DEFAULT ''
+                    );
 
-                CREATE TABLE IF NOT EXISTS expenses (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    amount REAL NOT NULL DEFAULT 0,
-                    description TEXT DEFAULT ''
-                );
-                """
-            )
+                    CREATE TABLE IF NOT EXISTS {self.schema}.expenses (
+                        id SERIAL PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        description TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                )
+            conn.commit()
 
 
 def calc_olx_fee(sell_price: float, delivery_type: str) -> float:
-    """Орієнтовна комісія OLX Доставки (2% + 20 грн). Коригується вручну в формі."""
     if delivery_type == "OLX Доставка" and sell_price > 0:
         return round(sell_price * 0.02 + 20.0, 2)
     return 0.0
@@ -131,14 +165,22 @@ def calc_order_profit(
     if status == "Повернення / Відмова":
         if delivery_type == "OLX Доставка":
             return 0.0
-        # Для післяплати: аванс клієнта мінус фактичні витрати на логістику туди-назад
         return round(prepayment - return_loss, 2)
 
     gross = (sell_price - drop_price) * qty
     return round(gross - olx_fee, 2)
 
 
-# --- Діалог додавання / редагування товару ---
+def parse_record_date(created_at: str) -> date | None:
+    raw = str(created_at or "").strip()
+    if len(raw) >= 10:
+        try:
+            return datetime.strptime(raw[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return None
+    return None
+
+
 class ProductDialog(QDialog):
     def __init__(self, parent=None, data: dict | None = None) -> None:
         super().__init__(parent)
@@ -157,13 +199,13 @@ class ProductDialog(QDialog):
         self.drop_spin.setRange(0, 100000)
         self.drop_spin.setDecimals(2)
         self.drop_spin.setSuffix(" грн")
-        self.drop_spin.setValue(data["drop_price"] if data else 0)
+        self.drop_spin.setValue(float(data["drop_price"]) if data else 0.0)
 
         self.sell_spin = QDoubleSpinBox()
         self.sell_spin.setRange(0, 100000)
         self.sell_spin.setDecimals(2)
         self.sell_spin.setSuffix(" грн")
-        self.sell_spin.setValue(data["sell_price"] if data else 0)
+        self.sell_spin.setValue(float(data["sell_price"]) if data else 0.0)
 
         self.notes_edit = QLineEdit(data["notes"] if data else "")
         self.notes_edit.setPlaceholderText("Колір, нюанси пакування, посилання...")
@@ -212,14 +254,12 @@ class ProductDialog(QDialog):
         }
 
 
-# --- Діалог додавання / редагування замовлення ---
 class OrderDialog(QDialog):
-    def __init__(self, parent=None, products: list[sqlite3.Row] = None, data: dict | None = None) -> None:
+    def __init__(self, parent=None, products: list[dict] | None = None, data: dict | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Картка замовлення")
         self.setMinimumWidth(500)
         self.products = products or []
-        self._is_editing = data is not None
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -227,7 +267,7 @@ class OrderDialog(QDialog):
         self.product_combo = QComboBox()
         self.product_combo.addItem("— Ввести товар вручну —", None)
         for p in self.products:
-            self.product_combo.addItem(f"[{p['sku']}] {p['name']} ({p['sell_price']:.0f} грн)", dict(p))
+            self.product_combo.addItem(f"[{p['sku']}] {p['name']} ({float(p['sell_price']):.0f} грн)", dict(p))
 
         self.sku_edit = QLineEdit(data["sku"] if data else "")
         self.name_edit = QLineEdit(data["product_name"] if data else "")
@@ -235,7 +275,7 @@ class OrderDialog(QDialog):
         self.qty_spin = QDoubleSpinBox()
         self.qty_spin.setRange(1, 100)
         self.qty_spin.setDecimals(0)
-        self.qty_spin.setValue(data["qty"] if data else 1)
+        self.qty_spin.setValue(float(data["qty"]) if data else 1.0)
 
         self.delivery_combo = QComboBox()
         self.delivery_combo.addItems(DELIVERY_TYPES)
@@ -259,34 +299,33 @@ class OrderDialog(QDialog):
         self.drop_spin = QDoubleSpinBox()
         self.drop_spin.setRange(0, 100000)
         self.drop_spin.setSuffix(" грн")
-        self.drop_spin.setValue(data["drop_price"] if data else 0)
+        self.drop_spin.setValue(float(data["drop_price"]) if data else 0.0)
 
         self.sell_spin = QDoubleSpinBox()
         self.sell_spin.setRange(0, 100000)
         self.sell_spin.setSuffix(" грн")
-        self.sell_spin.setValue(data["sell_price"] if data else 0)
+        self.sell_spin.setValue(float(data["sell_price"]) if data else 0.0)
 
         self.fee_spin = QDoubleSpinBox()
         self.fee_spin.setRange(0, 10000)
         self.fee_spin.setSuffix(" грн")
-        self.fee_spin.setValue(data["olx_fee"] if data else 0)
+        self.fee_spin.setValue(float(data["olx_fee"]) if data else 0.0)
 
         self.prepay_spin = QDoubleSpinBox()
         self.prepay_spin.setRange(0, 10000)
         self.prepay_spin.setSuffix(" грн")
-        self.prepay_spin.setValue(data["prepayment"] if data else 0)
+        self.prepay_spin.setValue(float(data["prepayment"]) if data else 0.0)
 
         self.loss_spin = QDoubleSpinBox()
         self.loss_spin.setRange(0, 10000)
         self.loss_spin.setSuffix(" грн")
-        self.loss_spin.setValue(data["return_loss"] if data else 0)
+        self.loss_spin.setValue(float(data["return_loss"]) if data else 0.0)
 
         self.notes_edit = QLineEdit(data["notes"] if data else "")
 
         self.profit_label = QLabel("Розрахунковий чистий результат: 0.00 грн")
         self.profit_label.setStyleSheet("font-size: 13px; font-weight: bold; color: #38bdf8;")
 
-        # Сигнали
         self.product_combo.currentIndexChanged.connect(self._on_product_selected)
         self.delivery_combo.currentTextChanged.connect(self._on_delivery_or_price_changed)
         self.sell_spin.valueChanged.connect(self._on_delivery_or_price_changed)
@@ -322,7 +361,6 @@ class OrderDialog(QDialog):
         layout.addWidget(buttons)
 
         if data and data.get("product_id"):
-            idx = self.product_combo.findData(data["product_id"], role=Qt.ItemDataRole.UserRole)
             for i in range(self.product_combo.count()):
                 item_data = self.product_combo.itemData(i)
                 if isinstance(item_data, dict) and item_data.get("id") == data["product_id"]:
@@ -336,10 +374,10 @@ class OrderDialog(QDialog):
     def _on_product_selected(self) -> None:
         prod = self.product_combo.currentData()
         if isinstance(prod, dict):
-            self.sku_edit.setText(prod["sku"])
-            self.name_edit.setText(prod["name"])
-            self.drop_spin.setValue(prod["drop_price"])
-            self.sell_spin.setValue(prod["sell_price"])
+            self.sku_edit.setText(str(prod["sku"]))
+            self.name_edit.setText(str(prod["name"]))
+            self.drop_spin.setValue(float(prod["drop_price"]))
+            self.sell_spin.setValue(float(prod["sell_price"]))
             self._on_delivery_or_price_changed()
 
     def _on_delivery_or_price_changed(self) -> None:
@@ -408,15 +446,18 @@ class OrderDialog(QDialog):
         }
 
 
-# --- Діалог додавання витрат ---
 class ExpenseDialog(QDialog):
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, data: dict | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Нова витрата / коригування")
-        self.setMinimumWidth(400)
+        self.setWindowTitle("Редагування витрати" if data else "Нова витрата / коригування")
+        self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
+
+        default_dt = data["created_at"] if data else datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.date_edit = QLineEdit(str(default_dt))
+        self.date_edit.setPlaceholderText("РРРР-ММ-ДД ГГ:ХХ")
 
         self.cat_combo = QComboBox()
         self.cat_combo.setEditable(True)
@@ -428,40 +469,56 @@ class ExpenseDialog(QDialog):
                 "Пакування / Інше",
             ]
         )
+        if data and data.get("category"):
+            self.cat_combo.setCurrentText(str(data["category"]))
 
         self.amount_spin = QDoubleSpinBox()
         self.amount_spin.setRange(0.01, 100000)
+        self.amount_spin.setDecimals(2)
         self.amount_spin.setSuffix(" грн")
+        if data and data.get("amount") is not None:
+            self.amount_spin.setValue(float(data["amount"]))
 
-        self.desc_edit = QLineEdit()
+        self.desc_edit = QLineEdit(str(data["description"]) if data else "")
         self.desc_edit.setPlaceholderText("Коментар (наприклад: за замовлення #12)")
 
+        form.addRow("Дата та час:", self.date_edit)
         form.addRow("Категорія:", self.cat_combo)
         form.addRow("Сума:", self.amount_spin)
         form.addRow("Опис:", self.desc_edit)
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self.validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def validate_and_accept(self) -> None:
+        dt_str = self.date_edit.text().strip()
+        if parse_record_date(dt_str) is None:
+            QMessageBox.warning(self, "Помилка", "Вкажіть коректну дату у форматі РРРР-ММ-ДД ГГ:ХХ.")
+            return
+        if not self.cat_combo.currentText().strip():
+            QMessageBox.warning(self, "Помилка", "Вкажіть категорію витрат.")
+            return
+        self.accept()
+
     def get_data(self) -> dict:
         return {
+            "created_at": self.date_edit.text().strip(),
             "category": self.cat_combo.currentText().strip(),
             "amount": self.amount_spin.value(),
             "description": self.desc_edit.text().strip(),
         }
 
 
-# --- Головне вікно CRM ---
 class DropCrmWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, db: Database) -> None:
         super().__init__()
-        self.db = Database(DB_PATH)
-        self.setWindowTitle(f"OLX + dropt.in.ua CRM  |  БД: {DB_PATH.name}")
-        self.resize(1180, 720)
-        self.setMinimumSize(960, 600)
+        self.db = db
+        self.setWindowTitle(f"OLX + dropt.in.ua CRM  |  Aiven ({self.db.schema})")
+        self.resize(1200, 740)
+        self.setMinimumSize(980, 620)
 
         self._apply_dark_theme()
         self._build_ui()
@@ -511,12 +568,16 @@ class DropCrmWindow(QMainWindow):
             QPushButton#PrimaryBtn:hover {
                 background-color: #6d28d9;
             }
-            QLineEdit, QComboBox, QDoubleSpinBox {
+            QLineEdit, QComboBox, QDoubleSpinBox, QDateEdit {
                 background-color: #27272a;
                 border: 1px solid #3f3f46;
                 border-radius: 4px;
                 padding: 5px 8px;
                 color: #f4f4f5;
+            }
+            QDateEdit:disabled {
+                color: #71717a;
+                background-color: #1f1f23;
             }
             QTableWidget {
                 background-color: #1f1f23;
@@ -533,7 +594,7 @@ class DropCrmWindow(QMainWindow):
                 border-right: 1px solid #3f3f46;
                 font-weight: bold;
             }
-            QFrame#KpiCard {
+            QFrame#KpiCard, QFrame#FilterPanel {
                 background-color: #222226;
                 border: 1px solid #323238;
                 border-radius: 8px;
@@ -559,14 +620,60 @@ class DropCrmWindow(QMainWindow):
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
         root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(12)
+        root.setSpacing(10)
+
+        # --- Панель вибору періоду для дашборду ---
+        period_frame = QFrame()
+        period_frame.setObjectName("FilterPanel")
+        period_bar = QHBoxLayout(period_frame)
+        period_bar.setContentsMargins(12, 8, 12, 8)
+
+        lbl_p = QLabel("Період дашборду:")
+        lbl_p.setStyleSheet("font-weight: bold; color: #e4e4e7;")
+
+        self.period_combo = QComboBox()
+        self.period_combo.addItems(PERIOD_MODES)
+        self.period_combo.setMinimumWidth(190)
+
+        today_q = QDate.currentDate()
+        first_day_q = QDate(today_q.year(), today_q.month(), 1)
+
+        self.date_from_edit = QDateEdit(first_day_q)
+        self.date_from_edit.setCalendarPopup(True)
+        self.date_from_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_from_edit.setEnabled(False)
+
+        self.date_to_edit = QDateEdit(today_q)
+        self.date_to_edit.setCalendarPopup(True)
+        self.date_to_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_to_edit.setEnabled(False)
+
+        self.period_hint_lbl = QLabel("")
+        self.period_hint_lbl.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+
+        self.period_combo.currentTextChanged.connect(self._on_period_mode_changed)
+        self.date_from_edit.dateChanged.connect(self.update_kpis)
+        self.date_to_edit.dateChanged.connect(self.update_kpis)
+
+        period_bar.addWidget(lbl_p)
+        period_bar.addWidget(self.period_combo)
+        period_bar.addSpacing(10)
+        period_bar.addWidget(QLabel("Від:"))
+        period_bar.addWidget(self.date_from_edit)
+        period_bar.addWidget(QLabel("До:"))
+        period_bar.addWidget(self.date_to_edit)
+        period_bar.addSpacing(12)
+        period_bar.addWidget(self.period_hint_lbl)
+        period_bar.addStretch()
+
+        root.addWidget(period_frame)
 
         # --- Верхній KPI-дашборд ---
         kpi_bar = QHBoxLayout()
-        c1, self.kpi_net_profit = self._make_kpi_card("Чистий прибуток (на руках)", "#4ade80")
+        c1, self.kpi_net_profit = self._make_kpi_card("Чистий прибуток (за період)", "#4ade80")
         c2, self.kpi_frozen = self._make_kpi_card("Очікується від dropt.in.ua", "#facc15")
         c3, self.kpi_in_transit = self._make_kpi_card("Маржа в дорозі / роботі", "#38bdf8")
-        c4, self.kpi_month_turnover = self._make_kpi_card("Оборот за поточний місяць (ліміт ~35к)", "#c084fc")
+        c4, self.kpi_turnover = self._make_kpi_card("Оборот за період (ліміт ~35к/міс)", "#c084fc")
         c5, self.kpi_buyout_rate = self._make_kpi_card("Відсоток викупу", "#f4f4f5")
 
         for c in (c1, c2, c3, c4, c5):
@@ -581,7 +688,48 @@ class DropCrmWindow(QMainWindow):
         self._build_products_tab()
         self._build_expenses_tab()
 
-    # ================= ВКЛАДКА 1: ЗАМОВЛЕННЯ =================
+    def _on_period_mode_changed(self, mode: str) -> None:
+        is_custom = mode == "За обрані дати"
+        self.date_from_edit.setEnabled(is_custom)
+        self.date_to_edit.setEnabled(is_custom)
+        self.update_kpis()
+
+    def _get_period_bounds(self) -> tuple[date | None, date | None, str]:
+        mode = self.period_combo.currentText()
+        today = date.today()
+
+        if mode == "За весь час":
+            return None, None, "Усі записи за весь час роботи"
+
+        if mode == "За поточний місяць":
+            start = date(today.year, today.month, 1)
+            return start, today, f"{start.isoformat()} — {today.isoformat()}"
+
+        if mode == "За поточний квартал":
+            q_start_month = ((today.month - 1) // 3) * 3 + 1
+            start = date(today.year, q_start_month, 1)
+            quarter_num = (today.month - 1) // 3 + 1
+            return start, today, f"Q{quarter_num} {today.year} ({start.isoformat()} — {today.isoformat()})"
+
+        if mode == "За поточний рік":
+            start = date(today.year, 1, 1)
+            return start, today, f"{today.year} рік ({start.isoformat()} — {today.isoformat()})"
+
+        # За обрані дати
+        d_from = self.date_from_edit.date().toPython()
+        d_to = self.date_to_edit.date().toPython()
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        return d_from, d_to, f"{d_from.isoformat()} — {d_to.isoformat()}"
+
+    def _in_period(self, created_at: str, start: date | None, end: date | None) -> bool:
+        if start is None or end is None:
+            return True
+        rec_date = parse_record_date(created_at)
+        if rec_date is None:
+            return False
+        return start <= rec_date <= end
+
     def _build_orders_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -600,6 +748,9 @@ class DropCrmWindow(QMainWindow):
         btn_del = QPushButton("Видалити")
         btn_del.clicked.connect(self.delete_order)
 
+        btn_refresh = QPushButton("Оновити з хмари")
+        btn_refresh.clicked.connect(self.refresh_all)
+
         btn_export = QPushButton("Експорт CSV")
         btn_export.clicked.connect(self.export_orders_csv)
 
@@ -610,13 +761,14 @@ class DropCrmWindow(QMainWindow):
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Пошук: ТТН, артикул, товар, клієнт...")
-        self.search_edit.setMaximumWidth(260)
+        self.search_edit.setMaximumWidth(250)
         self.search_edit.textChanged.connect(self.load_orders)
 
         bar.addWidget(btn_new)
         bar.addWidget(btn_edit)
         bar.addWidget(btn_copy_drop)
         bar.addWidget(btn_del)
+        bar.addWidget(btn_refresh)
         bar.addStretch()
         bar.addWidget(self.status_filter)
         bar.addWidget(self.search_edit)
@@ -653,7 +805,6 @@ class DropCrmWindow(QMainWindow):
         layout.addWidget(self.orders_table)
         self.tabs.addTab(tab, "1. Замовлення та продажі")
 
-    # ================= ВКЛАДКА 2: КАТАЛОГ ТОВАРІВ =================
     def _build_products_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -690,7 +841,6 @@ class DropCrmWindow(QMainWindow):
         layout.addWidget(self.products_table)
         self.tabs.addTab(tab, "2. Каталог товарів")
 
-    # ================= ВКЛАДКА 3: ВИТРАТИ =================
     def _build_expenses_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -700,13 +850,17 @@ class DropCrmWindow(QMainWindow):
         btn_add.setObjectName("PrimaryBtn")
         btn_add.clicked.connect(self.add_expense)
 
+        btn_edit = QPushButton("Редагувати")
+        btn_edit.clicked.connect(self.edit_expense)
+
         btn_del = QPushButton("Видалити запис")
         btn_del.clicked.connect(self.delete_expense)
 
-        self.total_expenses_lbl = QLabel("Усього додаткових витрат: 0.00 грн")
+        self.total_expenses_lbl = QLabel("Витрати: 0.00 грн")
         self.total_expenses_lbl.setStyleSheet("color: #f87171; font-weight: bold;")
 
         bar.addWidget(btn_add)
+        bar.addWidget(btn_edit)
         bar.addWidget(btn_del)
         bar.addStretch()
         bar.addWidget(self.total_expenses_lbl)
@@ -722,39 +876,59 @@ class DropCrmWindow(QMainWindow):
         self.expenses_table.verticalHeader().setVisible(False)
         self.expenses_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.expenses_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.expenses_table.doubleClicked.connect(self.edit_expense)
 
         layout.addWidget(self.expenses_table)
         self.tabs.addTab(tab, "3. Витрати та коригування")
 
-    # ================= ЛОГІКА ДАНИХ =================
+    def _show_db_error(self, action: str, exc: Exception) -> None:
+        QMessageBox.critical(self, "Помилка бази даних Aiven", f"Не вдалося виконати дію ({action}):\n\n{exc}")
+
     def refresh_all(self) -> None:
-        self.load_products()
-        self.load_orders()
-        self.load_expenses()
-        self.update_kpis()
+        try:
+            self.load_products()
+            self.load_orders()
+            self.load_expenses()
+            self.update_kpis()
+        except Exception as exc:
+            self._show_db_error("оновлення даних", exc)
 
     def update_kpis(self) -> None:
-        month_prefix = datetime.now().strftime("%Y-%m")
-        with self.db.connect() as conn:
-            orders = conn.execute("SELECT * FROM orders").fetchall()
-            exp_sum = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses").fetchone()[0]
+        start_d, end_d, label_text = self._get_period_bounds()
+        self.period_hint_lbl.setText(label_text)
 
-        paid_profit = sum(o["net_profit"] for o in orders if o["status"] == "Закрито (маржу виплачено)")
-        return_balance = sum(o["net_profit"] for o in orders if o["status"] == "Повернення / Відмова")
-        net_on_hand = paid_profit + return_balance - exp_sum
+        try:
+            with self.db.connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM orders")
+                    all_orders = cur.fetchall()
+                    cur.execute("SELECT * FROM expenses")
+                    all_expenses = cur.fetchall()
+        except Exception as exc:
+            self._show_db_error("розрахунок KPI", exc)
+            return
 
-        frozen = sum(o["net_profit"] for o in orders if o["status"] == "Отримано (чекаємо виплату)")
+        orders = [o for o in all_orders if self._in_period(str(o["created_at"]), start_d, end_d)]
+        expenses = [e for e in all_expenses if self._in_period(str(e["created_at"]), start_d, end_d)]
+
+        exp_period_sum = sum(float(e["amount"]) for e in expenses)
+        exp_all_sum = sum(float(e["amount"]) for e in all_expenses)
+
+        paid_profit = sum(float(o["net_profit"]) for o in orders if o["status"] == "Закрито (маржу виплачено)")
+        return_balance = sum(float(o["net_profit"]) for o in orders if o["status"] == "Повернення / Відмова")
+        net_on_hand = paid_profit + return_balance - exp_period_sum
+
+        frozen = sum(float(o["net_profit"]) for o in orders if o["status"] == "Отримано (чекаємо виплату)")
         in_work = sum(
-            o["net_profit"]
+            float(o["net_profit"])
             for o in orders
             if o["status"] in ("Нове (очікує ТТН/аванс)", "Передано дропу", "У дорозі")
         )
 
-        month_turnover = sum(
-            o["sell_price"] * o["qty"]
+        turnover = sum(
+            float(o["sell_price"]) * int(o["qty"])
             for o in orders
-            if o["created_at"].startswith(month_prefix)
-            and o["status"] in ("Отримано (чекаємо виплату)", "Закрито (маржу виплачено)")
+            if o["status"] in ("Отримано (чекаємо виплату)", "Закрито (маржу виплачено)")
         )
 
         completed = sum(
@@ -767,24 +941,34 @@ class DropCrmWindow(QMainWindow):
         self.kpi_net_profit.setText(f"{net_on_hand:+.2f} грн")
         self.kpi_frozen.setText(f"{frozen:.2f} грн")
         self.kpi_in_transit.setText(f"{in_work:.2f} грн")
-        self.kpi_month_turnover.setText(f"{month_turnover:.0f} грн")
+        self.kpi_turnover.setText(f"{turnover:.0f} грн")
         self.kpi_buyout_rate.setText(f"{buyout_pct:.0f}% ({completed}/{total_finished})")
 
-    # --- CRUD Товари ---
+        if start_d is None:
+            self.total_expenses_lbl.setText(f"Витрати за весь час: {exp_all_sum:.2f} грн")
+        else:
+            self.total_expenses_lbl.setText(
+                f"Витрати за обраний період: {exp_period_sum:.2f} грн  |  За весь час: {exp_all_sum:.2f} грн"
+            )
+
     def load_products(self) -> None:
         with self.db.connect() as conn:
-            rows = conn.execute("SELECT * FROM products ORDER BY id DESC").fetchall()
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM products ORDER BY id DESC")
+                rows = cur.fetchall()
 
         self.products_table.setRowCount(len(rows))
         for r_idx, row in enumerate(rows):
-            fee = calc_olx_fee(row["sell_price"], "OLX Доставка")
-            margin = round(row["sell_price"] - row["drop_price"] - fee, 2)
+            sell_p = float(row["sell_price"])
+            drop_p = float(row["drop_price"])
+            fee = calc_olx_fee(sell_p, "OLX Доставка")
+            margin = round(sell_p - drop_p - fee, 2)
             vals = [
                 str(row["id"]),
                 row["sku"],
                 row["name"],
-                f"{row['drop_price']:.2f}",
-                f"{row['sell_price']:.2f}",
+                f"{drop_p:.2f}",
+                f"{sell_p:.2f}",
                 f"{margin:+.2f} грн",
                 row["notes"],
             ]
@@ -798,33 +982,45 @@ class DropCrmWindow(QMainWindow):
         dlg = ProductDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
-            with self.db.connect() as conn:
-                conn.execute(
-                    "INSERT INTO products (sku, name, drop_price, sell_price, notes) VALUES (?, ?, ?, ?, ?)",
-                    (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"]),
-                )
-            self.refresh_all()
+            try:
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO products (sku, name, drop_price, sell_price, notes) VALUES (%s, %s, %s, %s, %s)",
+                            (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"]),
+                        )
+                    conn.commit()
+                self.refresh_all()
+            except Exception as exc:
+                self._show_db_error("додавання товару", exc)
 
     def edit_product(self) -> None:
         row = self.products_table.currentRow()
         if row < 0:
             return
         prod_id = int(self.products_table.item(row, 0).text())
-        with self.db.connect() as conn:
-            rec = conn.execute("SELECT * FROM products WHERE id = ?", (prod_id,)).fetchone()
-        if not rec:
-            return
-        dlg = ProductDialog(self, dict(rec))
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            d = dlg.get_data()
+        try:
             with self.db.connect() as conn:
-                conn.execute(
-                    """UPDATE products
-                       SET sku=?, name=?, drop_price=?, sell_price=?, notes=?
-                       WHERE id=?""",
-                    (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"], prod_id),
-                )
-            self.refresh_all()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM products WHERE id = %s", (prod_id,))
+                    rec = cur.fetchone()
+            if not rec:
+                return
+            dlg = ProductDialog(self, dict(rec))
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                d = dlg.get_data()
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """UPDATE products
+                               SET sku=%s, name=%s, drop_price=%s, sell_price=%s, notes=%s
+                               WHERE id=%s""",
+                            (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"], prod_id),
+                        )
+                    conn.commit()
+                self.refresh_all()
+        except Exception as exc:
+            self._show_db_error("редагування товару", exc)
 
     def delete_product(self) -> None:
         row = self.products_table.currentRow()
@@ -832,11 +1028,15 @@ class DropCrmWindow(QMainWindow):
             return
         prod_id = int(self.products_table.item(row, 0).text())
         if QMessageBox.question(self, "Підтвердження", "Видалити товар із каталогу?") == QMessageBox.StandardButton.Yes:
-            with self.db.connect() as conn:
-                conn.execute("DELETE FROM products WHERE id = ?", (prod_id,))
-            self.refresh_all()
+            try:
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM products WHERE id = %s", (prod_id,))
+                    conn.commit()
+                self.refresh_all()
+            except Exception as exc:
+                self._show_db_error("видалення товару", exc)
 
-    # --- CRUD Замовлення ---
     def load_orders(self) -> None:
         status_f = self.status_filter.currentText()
         search_q = self.search_edit.text().strip().lower()
@@ -844,16 +1044,21 @@ class DropCrmWindow(QMainWindow):
         query = "SELECT * FROM orders WHERE 1=1"
         params: list = []
         if status_f != "Усі статуси":
-            query += " AND status = ?"
+            query += " AND status = %s"
             params.append(status_f)
         if search_q:
-            query += " AND (LOWER(product_name) LIKE ? OR LOWER(sku) LIKE ? OR LOWER(ttn) LIKE ? OR LOWER(client_info) LIKE ?)"
+            query += (
+                " AND (LOWER(product_name) LIKE %s OR LOWER(sku) LIKE %s"
+                " OR LOWER(ttn) LIKE %s OR LOWER(client_info) LIKE %s)"
+            )
             like = f"%{search_q}%"
             params.extend([like, like, like, like])
         query += " ORDER BY id DESC"
 
         with self.db.connect() as conn:
-            rows = conn.execute(query, params).fetchall()
+            with conn.cursor() as cur:
+                cur.execute(query, params)
+                rows = cur.fetchall()
 
         self.orders_table.setRowCount(len(rows))
         status_colors = {
@@ -866,110 +1071,136 @@ class DropCrmWindow(QMainWindow):
         }
 
         for r_idx, row in enumerate(rows):
+            qty = int(row["qty"])
+            drop_p = float(row["drop_price"])
+            sell_p = float(row["sell_price"])
+            fee_p = float(row["olx_fee"])
+            net_p = float(row["net_profit"])
+
             vals = [
                 str(row["id"]),
-                row["created_at"],
-                row["sku"],
-                row["product_name"],
-                str(row["qty"]),
-                row["delivery_type"],
-                row["status"],
-                row["ttn"],
-                row["drop_order_id"],
-                row["client_info"],
-                f"{row['drop_price'] * row['qty']:.0f}",
-                f"{row['sell_price'] * row['qty']:.0f}",
-                f"{row['olx_fee']:.0f}",
-                f"{row['net_profit']:+.2f}",
+                str(row["created_at"]),
+                str(row["sku"]),
+                str(row["product_name"]),
+                str(qty),
+                str(row["delivery_type"]),
+                str(row["status"]),
+                str(row["ttn"]),
+                str(row["drop_order_id"]),
+                str(row["client_info"]),
+                f"{drop_p * qty:.0f}",
+                f"{sell_p * qty:.0f}",
+                f"{fee_p:.0f}",
+                f"{net_p:+.2f}",
             ]
             for c_idx, val in enumerate(vals):
                 item = QTableWidgetItem(val)
                 if c_idx == 6 and row["status"] in status_colors:
                     item.setForeground(QColor(status_colors[row["status"]]))
                 elif c_idx == 13:
-                    item.setForeground(QColor("#4ade80" if row["net_profit"] >= 0 else "#f87171"))
+                    item.setForeground(QColor("#4ade80" if net_p >= 0 else "#f87171"))
                     font = QFont()
                     font.setBold(True)
                     item.setFont(font)
                 self.orders_table.setItem(r_idx, c_idx, item)
 
     def add_order(self) -> None:
-        with self.db.connect() as conn:
-            prods = conn.execute("SELECT * FROM products ORDER BY name").fetchall()
+        try:
+            with self.db.connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM products ORDER BY name")
+                    prods = [dict(r) for r in cur.fetchall()]
+        except Exception as exc:
+            self._show_db_error("завантаження каталогу", exc)
+            return
+
         dlg = OrderDialog(self, prods)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-            with self.db.connect() as conn:
-                conn.execute(
-                    """INSERT INTO orders (
-                        created_at, product_id, product_name, sku, qty, delivery_type,
-                        status, ttn, drop_order_id, client_info, drop_price, sell_price,
-                        olx_fee, prepayment, return_loss, net_profit, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        now_str,
-                        d["product_id"],
-                        d["product_name"],
-                        d["sku"],
-                        d["qty"],
-                        d["delivery_type"],
-                        d["status"],
-                        d["ttn"],
-                        d["drop_order_id"],
-                        d["client_info"],
-                        d["drop_price"],
-                        d["sell_price"],
-                        d["olx_fee"],
-                        d["prepayment"],
-                        d["return_loss"],
-                        d["net_profit"],
-                        d["notes"],
-                    ),
-                )
-            self.refresh_all()
+            try:
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """INSERT INTO orders (
+                                created_at, product_id, product_name, sku, qty, delivery_type,
+                                status, ttn, drop_order_id, client_info, drop_price, sell_price,
+                                olx_fee, prepayment, return_loss, net_profit, notes
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                            (
+                                now_str,
+                                d["product_id"],
+                                d["product_name"],
+                                d["sku"],
+                                d["qty"],
+                                d["delivery_type"],
+                                d["status"],
+                                d["ttn"],
+                                d["drop_order_id"],
+                                d["client_info"],
+                                d["drop_price"],
+                                d["sell_price"],
+                                d["olx_fee"],
+                                d["prepayment"],
+                                d["return_loss"],
+                                d["net_profit"],
+                                d["notes"],
+                            ),
+                        )
+                    conn.commit()
+                self.refresh_all()
+            except Exception as exc:
+                self._show_db_error("створення замовлення", exc)
 
     def edit_order(self) -> None:
         row = self.orders_table.currentRow()
         if row < 0:
             return
         order_id = int(self.orders_table.item(row, 0).text())
-        with self.db.connect() as conn:
-            rec = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-            prods = conn.execute("SELECT * FROM products ORDER BY name").fetchall()
-        if not rec:
-            return
-        dlg = OrderDialog(self, prods, dict(rec))
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            d = dlg.get_data()
+        try:
             with self.db.connect() as conn:
-                conn.execute(
-                    """UPDATE orders SET
-                        product_id=?, product_name=?, sku=?, qty=?, delivery_type=?,
-                        status=?, ttn=?, drop_order_id=?, client_info=?, drop_price=?,
-                        sell_price=?, olx_fee=?, prepayment=?, return_loss=?, net_profit=?, notes=?
-                       WHERE id=?""",
-                    (
-                        d["product_id"],
-                        d["product_name"],
-                        d["sku"],
-                        d["qty"],
-                        d["delivery_type"],
-                        d["status"],
-                        d["ttn"],
-                        d["drop_order_id"],
-                        d["client_info"],
-                        d["drop_price"],
-                        d["sell_price"],
-                        d["olx_fee"],
-                        d["prepayment"],
-                        d["return_loss"],
-                        d["net_profit"],
-                        d["notes"],
-                        order_id,
-                    ),
-                )
-            self.refresh_all()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
+                    rec = cur.fetchone()
+                    cur.execute("SELECT * FROM products ORDER BY name")
+                    prods = [dict(r) for r in cur.fetchall()]
+            if not rec:
+                return
+            dlg = OrderDialog(self, prods, dict(rec))
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                d = dlg.get_data()
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """UPDATE orders SET
+                                product_id=%s, product_name=%s, sku=%s, qty=%s, delivery_type=%s,
+                                status=%s, ttn=%s, drop_order_id=%s, client_info=%s, drop_price=%s,
+                                sell_price=%s, olx_fee=%s, prepayment=%s, return_loss=%s, net_profit=%s, notes=%s
+                               WHERE id=%s""",
+                            (
+                                d["product_id"],
+                                d["product_name"],
+                                d["sku"],
+                                d["qty"],
+                                d["delivery_type"],
+                                d["status"],
+                                d["ttn"],
+                                d["drop_order_id"],
+                                d["client_info"],
+                                d["drop_price"],
+                                d["sell_price"],
+                                d["olx_fee"],
+                                d["prepayment"],
+                                d["return_loss"],
+                                d["net_profit"],
+                                d["notes"],
+                                order_id,
+                            ),
+                        )
+                    conn.commit()
+                self.refresh_all()
+        except Exception as exc:
+            self._show_db_error("оновлення замовлення", exc)
 
     def delete_order(self) -> None:
         row = self.orders_table.currentRow()
@@ -977,9 +1208,14 @@ class DropCrmWindow(QMainWindow):
             return
         order_id = int(self.orders_table.item(row, 0).text())
         if QMessageBox.question(self, "Підтвердження", f"Видалити замовлення #{order_id}?") == QMessageBox.StandardButton.Yes:
-            with self.db.connect() as conn:
-                conn.execute("DELETE FROM orders WHERE id = ?", (order_id,))
-            self.refresh_all()
+            try:
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM orders WHERE id = %s", (order_id,))
+                    conn.commit()
+                self.refresh_all()
+            except Exception as exc:
+                self._show_db_error("видалення замовлення", exc)
 
     def copy_for_drop(self) -> None:
         row = self.orders_table.currentRow()
@@ -987,17 +1223,25 @@ class DropCrmWindow(QMainWindow):
             QMessageBox.information(self, "Підказка", "Оберіть замовлення у таблиці.")
             return
         order_id = int(self.orders_table.item(row, 0).text())
-        with self.db.connect() as conn:
-            o = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        try:
+            with self.db.connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
+                    o = cur.fetchone()
+        except Exception as exc:
+            self._show_db_error("читання замовлення", exc)
+            return
+
         if not o:
             return
 
-        total_sell = o["sell_price"] * o["qty"]
+        total_sell = float(o["sell_price"]) * int(o["qty"])
+        prepay = float(o["prepayment"])
         if o["delivery_type"] == "OLX Доставка":
             pay_info = f"Зовнішня ТТН (OLX Доставка): {o['ttn'] or 'ВКАЗАТИ ТТН'}"
         elif o["delivery_type"] == "Післяплата (аванс 150 грн)":
-            cod = max(0.0, total_sell - o["prepayment"])
-            pay_info = f"Післяплата (наложка): {cod:.0f} грн (аванс {o['prepayment']:.0f} грн отримано)"
+            cod = max(0.0, total_sell - prepay)
+            pay_info = f"Післяплата (наложка): {cod:.0f} грн (аванс {prepay:.0f} грн отримано)"
         else:
             pay_info = "Повна оплата (без післяплати)"
 
@@ -1015,41 +1259,80 @@ class DropCrmWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Зберегти CSV", "drop_orders_export.csv", "CSV Files (*.csv)")
         if not path:
             return
-        with self.db.connect() as conn:
-            rows = conn.execute("SELECT * FROM orders ORDER BY id DESC").fetchall()
+        try:
+            with self.db.connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM orders ORDER BY id DESC")
+                    rows = cur.fetchall()
+        except Exception as exc:
+            self._show_db_error("експорт у CSV", exc)
+            return
+
         if not rows:
             return
+        headers = list(rows[0].keys())
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f, delimiter=";")
-            writer.writerow(rows[0].keys())
+            writer.writerow(headers)
             for r in rows:
-                writer.writerow(list(r))
+                writer.writerow([r[h] for h in headers])
         QMessageBox.information(self, "Експорт", f"Збережено {len(rows)} записів у:\n{path}")
 
-    # --- CRUD Витрати ---
     def load_expenses(self) -> None:
         with self.db.connect() as conn:
-            rows = conn.execute("SELECT * FROM expenses ORDER BY id DESC").fetchall()
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM expenses ORDER BY id DESC")
+                rows = cur.fetchall()
         self.expenses_table.setRowCount(len(rows))
-        total = 0.0
         for r_idx, row in enumerate(rows):
-            total += row["amount"]
-            vals = [str(row["id"]), row["created_at"], row["category"], f"{row['amount']:.2f} грн", row["description"]]
+            amt = float(row["amount"])
+            vals = [str(row["id"]), str(row["created_at"]), str(row["category"]), f"{amt:.2f} грн", str(row["description"])]
             for c_idx, val in enumerate(vals):
                 self.expenses_table.setItem(r_idx, c_idx, QTableWidgetItem(val))
-        self.total_expenses_lbl.setText(f"Усього додаткових витрат: {total:.2f} грн")
 
     def add_expense(self) -> None:
         dlg = ExpenseDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+            try:
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO expenses (created_at, category, amount, description) VALUES (%s, %s, %s, %s)",
+                            (d["created_at"], d["category"], d["amount"], d["description"]),
+                        )
+                    conn.commit()
+                self.refresh_all()
+            except Exception as exc:
+                self._show_db_error("додавання витрати", exc)
+
+    def edit_expense(self) -> None:
+        row = self.expenses_table.currentRow()
+        if row < 0:
+            return
+        exp_id = int(self.expenses_table.item(row, 0).text())
+        try:
             with self.db.connect() as conn:
-                conn.execute(
-                    "INSERT INTO expenses (created_at, category, amount, description) VALUES (?, ?, ?, ?)",
-                    (now_str, d["category"], d["amount"], d["description"]),
-                )
-            self.refresh_all()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM expenses WHERE id = %s", (exp_id,))
+                    rec = cur.fetchone()
+            if not rec:
+                return
+            dlg = ExpenseDialog(self, dict(rec))
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                d = dlg.get_data()
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """UPDATE expenses
+                               SET created_at=%s, category=%s, amount=%s, description=%s
+                               WHERE id=%s""",
+                            (d["created_at"], d["category"], d["amount"], d["description"], exp_id),
+                        )
+                    conn.commit()
+                self.refresh_all()
+        except Exception as exc:
+            self._show_db_error("редагування витрати", exc)
 
     def delete_expense(self) -> None:
         row = self.expenses_table.currentRow()
@@ -1057,13 +1340,29 @@ class DropCrmWindow(QMainWindow):
             return
         exp_id = int(self.expenses_table.item(row, 0).text())
         if QMessageBox.question(self, "Підтвердження", "Видалити запис про витрату?") == QMessageBox.StandardButton.Yes:
-            with self.db.connect() as conn:
-                conn.execute("DELETE FROM expenses WHERE id = ?", (exp_id,))
-            self.refresh_all()
+            try:
+                with self.db.connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM expenses WHERE id = %s", (exp_id,))
+                    conn.commit()
+                self.refresh_all()
+            except Exception as exc:
+                self._show_db_error("видалення витрати", exc)
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    try:
+        dsn = get_database_url()
+        db = Database(dsn=dsn, schema=SCHEMA)
+    except Exception as exc:
+        QMessageBox.critical(None, "Помилка підключення до Aiven", str(exc))
+        return 1
+
+    window = DropCrmWindow(db)
+    window.show()
+    return app.exec()
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    window = DropCrmWindow()
-    window.show()
-    sys.exit(app.exec())
+    sys.exit(main())

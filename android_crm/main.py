@@ -254,6 +254,14 @@ def main(page: ft.Page) -> None:
     page.padding = 12
     page.scroll = ft.ScrollMode.AUTO
 
+    for icon_candidate in (
+        BASE_DIR / "assets" / "icon.png",
+        BASE_DIR.parent / "assets" / "icon.png",
+    ):
+        if icon_candidate.is_file():
+            page.window.icon = str(icon_candidate)
+            break
+
     saved_dsn = page.client_storage.get("aiven_dsn") or os.getenv("DATABASE_URL", "")
     saved_schema = page.client_storage.get("aiven_schema") or os.getenv("PG_SCHEMA", "drop_crm")
 

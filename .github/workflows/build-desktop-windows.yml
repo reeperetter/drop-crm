@@ -26,11 +26,22 @@ jobs:
 
       - name: Install dependencies and PyInstaller
         run: |
-          uv pip install --system -e ./desktop_crm pyinstaller
+          uv pip install --system -e ./desktop_crm pyinstaller pillow
+
+      - name: Ensure Windows .ico exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path assets\icon.ico) -and (Test-Path assets\icon.png)) {
+            python -c 'from PIL import Image; im = Image.open("assets/icon.png").convert("RGBA"); im.save("assets/icon.ico", sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])'
+          }
 
       - name: Build Windows executable with PyInstaller
         shell: pwsh
         run: |
+          $iconArgs = @()
+          if (Test-Path assets\icon.ico) {
+            $iconArgs = @("--icon", "assets\icon.ico", "--add-data", "assets\icon.ico;assets")
+          }
           pyinstaller `
             --noconfirm `
             --clean `
@@ -38,8 +49,10 @@ jobs:
             --windowed `
             --paths "desktop_crm" `
             --name "drop-crm-windows" `
-            --collect-all PySide6 `
-            --collect-all psycopg `
+            --hidden-import "psycopg" `
+            --hidden-import "dotenv" `
+            --collect-data "psycopg" `
+            @iconArgs `
             desktop_crm/desktop_crm/__main__.py
 
       - name: Package release archive

@@ -9,7 +9,7 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from PySide6.QtCore import QDate, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -47,6 +47,23 @@ for env_candidate in (RUNTIME_DIR / ".env", Path.cwd() / ".env"):
     if env_candidate.is_file():
         load_dotenv(env_candidate, override=False)
         break
+
+
+def _resolve_icon_path() -> Path | None:
+    candidates = [
+        RUNTIME_DIR / "assets" / "icon.png",
+        RUNTIME_DIR / "assets" / "icon.ico",
+        Path(__file__).resolve().parent.parent.parent / "assets" / "icon.png",
+        Path(__file__).resolve().parent.parent.parent / "assets" / "icon.ico",
+    ]
+    if getattr(sys, "_MEIPASS", None):
+        meipass = Path(sys._MEIPASS)
+        candidates.extend([meipass / "assets" / "icon.png", meipass / "assets" / "icon.ico"])
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
 
 RAW_SCHEMA = os.getenv("PG_SCHEMA", "drop_crm").strip()
 SCHEMA = RAW_SCHEMA if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", RAW_SCHEMA) else "drop_crm"
@@ -522,6 +539,13 @@ class DropCrmWindow(QMainWindow):
         self.setMinimumSize(980, 620)
 
         self._apply_dark_theme()
+        icon_path = _resolve_icon_path()
+        if icon_path:
+            icon = QIcon(str(icon_path))
+            self.setWindowIcon(icon)
+            if QApplication.instance():
+                QApplication.instance().setWindowIcon(icon)
+
         self._build_ui()
         self.refresh_all()
 
@@ -1349,6 +1373,9 @@ class DropCrmWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
+    icon_path = _resolve_icon_path()
+    if icon_path:
+        app.setWindowIcon(QIcon(str(icon_path)))
     try:
         dsn = get_database_url()
         db = Database(dsn=dsn, schema=SCHEMA)

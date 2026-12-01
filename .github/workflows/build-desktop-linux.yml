@@ -30,6 +30,10 @@ jobs:
 
       - name: Build Linux app folder with PyInstaller
         run: |
+          ICON_ARGS=()
+          if [ -f assets/icon.png ]; then
+            ICON_ARGS+=(--icon "assets/icon.png" --add-data "assets/icon.png:assets")
+          fi
           pyinstaller \
             --noconfirm \
             --clean \
@@ -40,6 +44,7 @@ jobs:
             --hidden-import "psycopg" \
             --hidden-import "dotenv" \
             --collect-data "psycopg" \
+            "${ICON_ARGS[@]}" \
             desktop_crm/desktop_crm/__main__.py
 
       - name: Create launcher script inside bundle

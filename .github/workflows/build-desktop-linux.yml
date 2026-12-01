@@ -1,0 +1,58 @@
+name: Build Desktop App (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Мітка версії для архіву (опціонально)"
+        required: false
+        default: "dev"
+        type: string
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          uv pip install --system -e ./desktop_crm pyinstaller
+
+      - name: Build Linux binary with PyInstaller
+        run: |
+          pyinstaller \
+            --noconfirm \
+            --clean \
+            --onefile \
+            --windowed \
+            --name "drop-crm-linux" \
+            --collect-all PySide6 \
+            --collect-all psycopg \
+            desktop_crm/__main__.py
+
+      - name: Package release archive
+        run: |
+          mkdir -p release_linux
+          cp dist/drop-crm-linux release_linux/
+          chmod +x release_linux/drop-crm-linux
+          if [ -f .env.example ]; then
+            cp .env.example release_linux/
+          fi
+          tar -czf "drop-crm-linux-${{ inputs.tag || 'dev' }}.tar.gz" -C release_linux .
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: drop-crm-desktop-linux
+          path: drop-crm-linux-*.tar.gz
+          if-no-files-found: error

@@ -344,7 +344,6 @@ def _kpi_box(title: str, value_ctrl: ft.Text) -> ft.Container:
         height=72,
         padding=8,
         bgcolor=ft.Colors.GREY_900,
-        border=ft.border.all(1, ft.Colors.GREY_800),
         border_radius=8,
         content=ft.Column(
             [
@@ -394,11 +393,11 @@ def main(page: ft.Page) -> None:
         status_banner.color = ft.Colors.RED_400 if is_error else ft.Colors.GREEN_400
         page.update()
 
-    kpi_profit = ft.Text("+0.00 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_400, max_lines=1)
-    kpi_frozen = ft.Text("0.00 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400, max_lines=1)
-    kpi_in_work = ft.Text("0.00 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300, max_lines=1)
-    kpi_turnover = ft.Text("0 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_300, max_lines=1)
-    kpi_buyout = ft.Text("100%", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_200, max_lines=1)
+    kpi_profit = ft.Text("+0.00 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_400, max_lines=1)
+    kpi_frozen = ft.Text("0.00 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400, max_lines=1)
+    kpi_in_work = ft.Text("0.00 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300, max_lines=1)
+    kpi_turnover = ft.Text("0 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_300, max_lines=1)
+    kpi_buyout = ft.Text("100%", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_200, max_lines=1)
 
     content_col = ft.Column(spacing=10, expand=True)
 

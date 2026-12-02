@@ -342,7 +342,7 @@ def _kpi_box(title: str, value_ctrl: ft.Text) -> ft.Container:
     return ft.Container(
         expand=True,
         height=72,
-        padding=ft.padding.symmetric(horizontal=10, vertical=8),
+        padding=8,
         bgcolor=ft.Colors.GREY_900,
         border=ft.border.all(1, ft.Colors.GREY_800),
         border_radius=8,

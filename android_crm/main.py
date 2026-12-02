@@ -149,7 +149,11 @@ class PgClient:
         use_ssl = ssl_mode in ("require", "verify-ca", "verify-full", "prefer", "allow") or (
             "aivencloud.com" in parsed.hostname
         )
-        ssl_ctx = ssl.create_default_context() if use_ssl else None
+        ssl_ctx = None
+        if use_ssl:
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
 
         return pg8000.dbapi.connect(
             user=unquote(parsed.username or ""),

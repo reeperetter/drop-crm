@@ -34,6 +34,7 @@ PERIOD_MODES = [
     "За поточний місяць",
     "За поточний квартал",
     "За поточний рік",
+    "За обрані дати",
 ]
 
 
@@ -108,7 +109,17 @@ def parse_record_date(created_at: str) -> date | None:
     return None
 
 
-def in_period(created_at: str, mode: str) -> bool:
+def parse_filter_date(raw_val: str) -> date | None:
+    s = (raw_val or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def in_period(created_at: str, mode: str, custom_from: date | None = None, custom_to: date | None = None) -> bool:
     if mode == "За весь час":
         return True
     rec_d = parse_record_date(created_at)
@@ -116,15 +127,20 @@ def in_period(created_at: str, mode: str) -> bool:
         return False
     today = date.today()
     if mode == "За поточний місяць":
-        start = date(today.year, today.month, 1)
+        start, end = date(today.year, today.month, 1), today
     elif mode == "За поточний квартал":
         q_month = ((today.month - 1) // 3) * 3 + 1
-        start = date(today.year, q_month, 1)
+        start, end = date(today.year, q_month, 1), today
     elif mode == "За поточний рік":
-        start = date(today.year, 1, 1)
+        start, end = date(today.year, 1, 1), today
+    elif mode == "За обрані дати":
+        start = custom_from or date(today.year, today.month, 1)
+        end = custom_to or today
+        if start > end:
+            start, end = end, start
     else:
         return True
-    return start <= rec_d <= today
+    return start <= rec_d <= end
 
 
 def _rows_to_dicts(cursor) -> list[dict]:
@@ -132,6 +148,20 @@ def _rows_to_dicts(cursor) -> list[dict]:
         return []
     cols = [col[0] for col in cursor.description]
     return [dict(zip(cols, row)) for row in cursor.fetchall()]
+
+
+def _to_float(val, default: float = 0.0) -> float:
+    try:
+        return float(str(val).replace(",", ".").strip())
+    except Exception:
+        return default
+
+
+def _to_int(val, default: int = 1) -> int:
+    try:
+        return int(float(str(val).replace(",", ".").strip()))
+    except Exception:
+        return default
 
 
 class PgClient:
@@ -265,29 +295,46 @@ class PgClient:
             cur.close()
             conn.close()
 
-    def update_order_status(self, order_id: int, new_status: str, ttn: str) -> None:
+    def update_order(self, order_id: int, d: dict) -> None:
         conn = self.connect()
         cur = conn.cursor()
         try:
-            cur.execute(f"SELECT * FROM {self.schema}.orders WHERE id = %s", (order_id,))
-            rows = _rows_to_dicts(cur)
-            if not rows:
-                return
-            row = rows[0]
-            net = calc_order_profit(
-                status=new_status,
-                delivery_type=row["delivery_type"],
-                qty=int(row["qty"]),
-                drop_price=float(row["drop_price"]),
-                sell_price=float(row["sell_price"]),
-                olx_fee=float(row["olx_fee"]),
-                prepayment=float(row["prepayment"]),
-                return_loss=float(row["return_loss"]),
-            )
             cur.execute(
-                f"UPDATE {self.schema}.orders SET status = %s, ttn = %s, net_profit = %s WHERE id = %s",
-                (new_status, ttn.strip(), net, order_id),
+                f"""UPDATE {self.schema}.orders SET
+                    product_id=%s, product_name=%s, sku=%s, qty=%s, delivery_type=%s,
+                    status=%s, ttn=%s, drop_order_id=%s, client_info=%s, drop_price=%s,
+                    sell_price=%s, olx_fee=%s, prepayment=%s, return_loss=%s, net_profit=%s, notes=%s
+                    WHERE id=%s""",
+                (
+                    d.get("product_id"),
+                    d["product_name"],
+                    d["sku"],
+                    d["qty"],
+                    d["delivery_type"],
+                    d["status"],
+                    d["ttn"],
+                    d["drop_order_id"],
+                    d["client_info"],
+                    d["drop_price"],
+                    d["sell_price"],
+                    d["olx_fee"],
+                    d["prepayment"],
+                    d["return_loss"],
+                    d["net_profit"],
+                    d["notes"],
+                    order_id,
+                ),
             )
+            conn.commit()
+        finally:
+            cur.close()
+            conn.close()
+
+    def delete_order(self, order_id: int) -> None:
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(f"DELETE FROM {self.schema}.orders WHERE id = %s", (order_id,))
             conn.commit()
         finally:
             cur.close()
@@ -306,6 +353,29 @@ class PgClient:
             cur.close()
             conn.close()
 
+    def update_product(self, prod_id: int, d: dict) -> None:
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                f"UPDATE {self.schema}.products SET sku=%s, name=%s, drop_price=%s, sell_price=%s, notes=%s WHERE id=%s",
+                (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"], prod_id),
+            )
+            conn.commit()
+        finally:
+            cur.close()
+            conn.close()
+
+    def delete_product(self, prod_id: int) -> None:
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(f"DELETE FROM {self.schema}.products WHERE id = %s", (prod_id,))
+            conn.commit()
+        finally:
+            cur.close()
+            conn.close()
+
     def insert_expense(self, d: dict) -> None:
         conn = self.connect()
         cur = conn.cursor()
@@ -313,7 +383,7 @@ class PgClient:
             cur.execute(
                 f"INSERT INTO {self.schema}.expenses (created_at, category, amount, description) VALUES (%s, %s, %s, %s)",
                 (
-                    datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    d.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M"),
                     d["category"],
                     d["amount"],
                     d["description"],
@@ -324,14 +394,24 @@ class PgClient:
             cur.close()
             conn.close()
 
-    def update_expense(self, exp_id: int, category: str, amount: float, description: str) -> None:
+    def update_expense(self, exp_id: int, d: dict) -> None:
         conn = self.connect()
         cur = conn.cursor()
         try:
             cur.execute(
-                f"UPDATE {self.schema}.expenses SET category = %s, amount = %s, description = %s WHERE id = %s",
-                (category, amount, description, exp_id),
+                f"UPDATE {self.schema}.expenses SET created_at=%s, category=%s, amount=%s, description=%s WHERE id=%s",
+                (d["created_at"], d["category"], d["amount"], d["description"], exp_id),
             )
+            conn.commit()
+        finally:
+            cur.close()
+            conn.close()
+
+    def delete_expense(self, exp_id: int) -> None:
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            cur.execute(f"DELETE FROM {self.schema}.expenses WHERE id = %s", (exp_id,))
             conn.commit()
         finally:
             cur.close()
@@ -371,16 +451,19 @@ def main(page: ft.Page) -> None:
             break
 
     saved_dsn, saved_schema = _load_saved_config()
-
-    client: PgClient | None = None
-    if saved_dsn.strip():
-        client = PgClient(saved_dsn, saved_schema)
+    client: PgClient | None = PgClient(saved_dsn, saved_schema) if saved_dsn.strip() else None
 
     orders_cache: list[dict] = []
     products_cache: list[dict] = []
     expenses_cache: list[dict] = []
+
     current_tab = 0
     current_period = "За весь час"
+    today_obj = date.today()
+    custom_from_str = date(today_obj.year, today_obj.month, 1).isoformat()
+    custom_to_str = today_obj.isoformat()
+    status_filter = "Усі статуси"
+    search_query = ""
 
     status_banner = ft.Text(
         "БД: не налаштовано (перейдіть у вкладку Aiven)",
@@ -393,17 +476,34 @@ def main(page: ft.Page) -> None:
         status_banner.color = ft.Colors.RED_400 if is_error else ft.Colors.GREEN_400
         page.update()
 
+    def close_dialog(dlg: ft.AlertDialog) -> None:
+        dlg.open = False
+        page.update()
+
+    def show_dialog(dlg: ft.AlertDialog) -> None:
+        page.dialog = dlg
+        dlg.open = True
+        page.update()
+
     kpi_profit = ft.Text("+0.00 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_400, max_lines=1)
     kpi_frozen = ft.Text("0.00 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400, max_lines=1)
     kpi_in_work = ft.Text("0.00 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300, max_lines=1)
     kpi_turnover = ft.Text("0 грн", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_300, max_lines=1)
-    kpi_buyout = ft.Text("100%", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_200, max_lines=1)
+    kpi_buyout = ft.Text("100% (0/0)", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_200, max_lines=1)
 
+    custom_dates_row = ft.Row(visible=False, spacing=8)
     content_col = ft.Column(spacing=10, expand=True)
 
     def recalc_kpis() -> None:
-        f_orders = [o for o in orders_cache if in_period(str(o.get("created_at", "")), current_period)]
-        f_expenses = [e for e in expenses_cache if in_period(str(e.get("created_at", "")), current_period)]
+        d_from = parse_filter_date(custom_from_str)
+        d_to = parse_filter_date(custom_to_str)
+
+        f_orders = [
+            o for o in orders_cache if in_period(str(o.get("created_at", "")), current_period, d_from, d_to)
+        ]
+        f_expenses = [
+            e for e in expenses_cache if in_period(str(e.get("created_at", "")), current_period, d_from, d_to)
+        ]
 
         exp_sum = sum(float(e.get("amount", 0)) for e in f_expenses)
         paid = sum(float(o.get("net_profit", 0)) for o in f_orders if o.get("status") == "Закрито (маржу виплачено)")
@@ -436,200 +536,351 @@ def main(page: ft.Page) -> None:
         kpi_turnover.value = f"{turnover:.0f} грн"
         kpi_buyout.value = f"{buyout_pct:.0f}% ({completed}/{total_finished})"
 
-    def open_status_dialog(order: dict) -> None:
-        dd_status = ft.Dropdown(
-            label="Статус замовлення",
-            value=order.get("status", ORDER_STATUSES[0]),
-            options=[ft.dropdown.Option(s) for s in ORDER_STATUSES],
-        )
-        tf_ttn = ft.TextField(label="ТТН", value=str(order.get("ttn", "")))
-
-        def save_st(_):
-            if not client:
-                return
-            try:
-                client.update_order_status(int(order["id"]), dd_status.value, tf_ttn.value or "")
-                dlg.open = False
-                page.update()
-                refresh_data()
-                notify("Статус оновлено")
-            except Exception as ex:
-                notify(f"Помилка: {ex}", is_error=True)
-
-        dlg = ft.AlertDialog(
-            title=ft.Text(f"Замовлення #{order['id']}"),
-            content=ft.Column([dd_status, tf_ttn], tight=True, spacing=10),
-            actions=[
-                ft.TextButton("Скасувати", on_click=lambda _: setattr(dlg, "open", False) or page.update()),
-                ft.FilledButton("Зберегти", on_click=save_st),
-            ],
-        )
-        page.dialog = dlg
-        dlg.open = True
-        page.update()
-
-    def copy_drop_text(o: dict) -> None:
+    def format_drop_text(o: dict) -> str:
         total_sell = float(o.get("sell_price", 0)) * int(o.get("qty", 1))
         prepay = float(o.get("prepayment", 0))
         if o.get("delivery_type") == "OLX Доставка":
             pay_line = f"Зовнішня ТТН (OLX Доставка): {o.get('ttn') or 'ВКАЗАТИ ТТН'}"
         elif o.get("delivery_type") == "Післяплата (аванс 150 грн)":
             cod = max(0.0, total_sell - prepay)
-            pay_line = f"Післяплата: {cod:.0f} грн (аванс {prepay:.0f} грн)"
+            pay_line = f"Післяплата (наложка): {cod:.0f} грн (аванс {prepay:.0f} грн отримано)"
         else:
-            pay_line = "Повна оплата"
+            pay_line = "Повна оплата (без післяплати)"
 
-        txt = (
+        return (
             f"Замовлення для відправки (dropt.in.ua):\n"
             f"• Товар: [{o.get('sku', '')}] {o.get('product_name', '')} — {o.get('qty', 1)} шт.\n"
             f"• Оплата/ТТН: {pay_line}\n"
             f"• Отримувач: {o.get('client_info') or '—'}\n"
-            f"• Примітка: {o.get('notes') or 'Перевірити комплектність'}"
+            f"• Примітка: {o.get('notes') or 'Перевірити комплектність перед відправкою'}"
         )
-        page.set_clipboard(txt)
-        notify("Заявку для dropt.in.ua скопійовано")
 
-    def open_new_order_dialog() -> None:
+    def open_drop_copy_dialog(o: dict) -> None:
+        txt = format_drop_text(o)
+        copied = False
+        try:
+            clip = getattr(page, "clipboard", None)
+            if clip is not None and hasattr(clip, "set"):
+                clip.set(txt)
+                copied = True
+        except Exception:
+            copied = False
+
+        tf_box = ft.TextField(value=txt, multiline=True, min_rows=6, max_rows=10, read_only=True)
+        dlg = ft.AlertDialog(
+            title=ft.Text(f"Заявка дропу #{o['id']}"),
+            content=ft.Column(
+                [
+                    ft.Text(
+                        "Скопійовано у буфер обміну." if copied else "Виділіть текст нижче та скопіюйте:",
+                        size=12,
+                        color=ft.Colors.GREEN_400 if copied else ft.Colors.AMBER_400,
+                    ),
+                    tf_box,
+                ],
+                tight=True,
+                spacing=8,
+            ),
+            actions=[ft.FilledButton("Закрити", on_click=lambda _, d=None: close_dialog(dlg))],
+        )
+        show_dialog(dlg)
+
+    def open_order_form(existing: dict | None = None) -> None:
         prod_options = [ft.dropdown.Option("manual", "— Ввести вручну —")]
-        prod_map = {}
+        prod_map: dict[str, dict] = {}
         for p in products_cache:
             key = str(p["id"])
             prod_map[key] = p
             prod_options.append(ft.dropdown.Option(key, f"[{p['sku']}] {p['name']} ({float(p['sell_price']):.0f} грн)"))
 
-        dd_prod = ft.Dropdown(label="Товар з каталогу", value="manual", options=prod_options)
-        tf_sku = ft.TextField(label="Артикул дропа")
-        tf_name = ft.TextField(label="Назва товару")
-        tf_qty = ft.TextField(label="Кількість", value="1", keyboard_type=ft.KeyboardType.NUMBER)
+        init_prod_key = "manual"
+        if existing and existing.get("product_id") is not None and str(existing["product_id"]) in prod_map:
+            init_prod_key = str(existing["product_id"])
+
+        dd_prod = ft.Dropdown(label="Шаблон з каталогу", value=init_prod_key, options=prod_options)
+        tf_sku = ft.TextField(label="Артикул дропа", value=str(existing.get("sku", "")) if existing else "")
+        tf_name = ft.TextField(label="Назва товару", value=str(existing.get("product_name", "")) if existing else "")
+        tf_qty = ft.TextField(
+            label="Кількість",
+            value=str(existing.get("qty", 1)) if existing else "1",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
         dd_deliv = ft.Dropdown(
             label="Тип угоди",
-            value=DELIVERY_TYPES[0],
+            value=str(existing.get("delivery_type", DELIVERY_TYPES[0])) if existing else DELIVERY_TYPES[0],
             options=[ft.dropdown.Option(d) for d in DELIVERY_TYPES],
         )
-        tf_drop = ft.TextField(label="Ціна закупки", value="0", keyboard_type=ft.KeyboardType.NUMBER)
-        tf_sell = ft.TextField(label="Ціна продажу", value="0", keyboard_type=ft.KeyboardType.NUMBER)
-        tf_ttn = ft.TextField(label="ТТН")
-        tf_client = ft.TextField(label="Отримувач (ПІБ, тел, відділення)")
+        dd_status = ft.Dropdown(
+            label="Статус",
+            value=str(existing.get("status", ORDER_STATUSES[0])) if existing else ORDER_STATUSES[0],
+            options=[ft.dropdown.Option(s) for s in ORDER_STATUSES],
+        )
+        tf_ttn = ft.TextField(label="ТТН (Нова/Укрпошта)", value=str(existing.get("ttn", "")) if existing else "")
+        tf_drop_id = ft.TextField(
+            label="№ замовлення дропа",
+            value=str(existing.get("drop_order_id", "")) if existing else "",
+        )
+        tf_client = ft.TextField(
+            label="Дані отримувача",
+            value=str(existing.get("client_info", "")) if existing else "",
+        )
+        tf_drop_p = ft.TextField(
+            label="Ціна закупки (1 шт)",
+            value=str(existing.get("drop_price", 0)) if existing else "0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
+        tf_sell_p = ft.TextField(
+            label="Ціна продажу (1 шт)",
+            value=str(existing.get("sell_price", 0)) if existing else "0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
+        tf_fee = ft.TextField(
+            label="Комісія OLX",
+            value=str(existing.get("olx_fee", 0)) if existing else "0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
+        tf_prepay = ft.TextField(
+            label="Аванс від клієнта",
+            value=str(existing.get("prepayment", 0)) if existing else "0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
+        tf_loss = ft.TextField(
+            label="Втрати на доставці (при відмові)",
+            value=str(existing.get("return_loss", 0)) if existing else "0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
+        tf_notes = ft.TextField(label="Примітка", value=str(existing.get("notes", "")) if existing else "")
+
+        profit_preview = ft.Text("Чистий результат: +0.00 грн", weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300)
+
+        def recompute_preview(_=None) -> None:
+            qty = max(1, _to_int(tf_qty.value, 1))
+            net = calc_order_profit(
+                status=dd_status.value or ORDER_STATUSES[0],
+                delivery_type=dd_deliv.value or DELIVERY_TYPES[0],
+                qty=qty,
+                drop_price=_to_float(tf_drop_p.value, 0.0),
+                sell_price=_to_float(tf_sell_p.value, 0.0),
+                olx_fee=_to_float(tf_fee.value, 0.0),
+                prepayment=_to_float(tf_prepay.value, 0.0),
+                return_loss=_to_float(tf_loss.value, 0.0),
+            )
+            profit_preview.value = f"Чистий результат по угоді: {net:+.2f} грн"
+            profit_preview.color = ft.Colors.GREEN_400 if net >= 0 else ft.Colors.RED_400
+            page.update()
 
         def on_prod_change(_):
-            p = prod_map.get(dd_prod.value)
+            p = prod_map.get(dd_prod.value or "")
             if p:
                 tf_sku.value = str(p.get("sku", ""))
                 tf_name.value = str(p.get("name", ""))
-                tf_drop.value = str(p.get("drop_price", 0))
-                tf_sell.value = str(p.get("sell_price", 0))
-                page.update()
+                tf_drop_p.value = str(p.get("drop_price", 0))
+                tf_sell_p.value = str(p.get("sell_price", 0))
+                qty = max(1, _to_int(tf_qty.value, 1))
+                tf_fee.value = str(calc_olx_fee(_to_float(tf_sell_p.value, 0.0) * qty, dd_deliv.value or DELIVERY_TYPES[0]))
+            recompute_preview()
+
+        def on_deliv_or_price_change(_):
+            d_type = dd_deliv.value or DELIVERY_TYPES[0]
+            qty = max(1, _to_int(tf_qty.value, 1))
+            total_sell = _to_float(tf_sell_p.value, 0.0) * qty
+            tf_fee.value = str(calc_olx_fee(total_sell, d_type))
+            if d_type == "Післяплата (аванс 150 грн)" and _to_float(tf_prepay.value, 0.0) == 0.0:
+                tf_prepay.value = "150"
+            elif d_type == "OLX Доставка":
+                tf_prepay.value = "0"
+            recompute_preview()
 
         dd_prod.on_change = on_prod_change
+        dd_deliv.on_change = on_deliv_or_price_change
+        tf_sell_p.on_change = on_deliv_or_price_change
+        tf_qty.on_change = on_deliv_or_price_change
+        dd_status.on_change = recompute_preview
+        tf_drop_p.on_change = recompute_preview
+        tf_fee.on_change = recompute_preview
+        tf_prepay.on_change = recompute_preview
+        tf_loss.on_change = recompute_preview
 
         def save_ord(_):
             if not client:
                 notify("Спочатку вкажіть DATABASE_URL у налаштуваннях", is_error=True)
                 return
-            if not (tf_name.value or "").strip():
+            name_val = (tf_name.value or "").strip()
+            if not name_val:
                 notify("Вкажіть назву товару", is_error=True)
                 return
             try:
-                qty = max(1, int(float(tf_qty.value or 1)))
-                drop_p = float(tf_drop.value or 0)
-                sell_p = float(tf_sell.value or 0)
+                qty = max(1, _to_int(tf_qty.value, 1))
                 d_type = dd_deliv.value or DELIVERY_TYPES[0]
-                fee = calc_olx_fee(sell_p * qty, d_type)
-                prepay = 150.0 if d_type == "Післяплата (аванс 150 грн)" else 0.0
-                status = ORDER_STATUSES[0]
-                net = calc_order_profit(status, d_type, qty, drop_p, sell_p, fee, prepay, 0.0)
-                prod_id = int(dd_prod.value) if dd_prod.value in prod_map else None
+                status = dd_status.value or ORDER_STATUSES[0]
+                drop_p = _to_float(tf_drop_p.value, 0.0)
+                sell_p = _to_float(tf_sell_p.value, 0.0)
+                fee_p = _to_float(tf_fee.value, 0.0)
+                prepay_p = _to_float(tf_prepay.value, 0.0)
+                loss_p = _to_float(tf_loss.value, 0.0)
+                net_p = calc_order_profit(status, d_type, qty, drop_p, sell_p, fee_p, prepay_p, loss_p)
+                prod_id = int(dd_prod.value) if (dd_prod.value in prod_map) else None
 
-                client.insert_order(
-                    {
-                        "product_id": prod_id,
-                        "sku": (tf_sku.value or "").strip(),
-                        "product_name": (tf_name.value or "").strip(),
-                        "qty": qty,
-                        "delivery_type": d_type,
-                        "status": status,
-                        "ttn": (tf_ttn.value or "").strip(),
-                        "drop_order_id": "",
-                        "client_info": (tf_client.value or "").strip(),
-                        "drop_price": drop_p,
-                        "sell_price": sell_p,
-                        "olx_fee": fee,
-                        "prepayment": prepay,
-                        "return_loss": 0.0,
-                        "net_profit": net,
-                        "notes": "",
-                    }
-                )
-                dlg.open = False
-                page.update()
+                payload = {
+                    "product_id": prod_id,
+                    "sku": (tf_sku.value or "").strip(),
+                    "product_name": name_val,
+                    "qty": qty,
+                    "delivery_type": d_type,
+                    "status": status,
+                    "ttn": (tf_ttn.value or "").strip(),
+                    "drop_order_id": (tf_drop_id.value or "").strip(),
+                    "client_info": (tf_client.value or "").strip(),
+                    "drop_price": drop_p,
+                    "sell_price": sell_p,
+                    "olx_fee": fee_p,
+                    "prepayment": prepay_p,
+                    "return_loss": loss_p,
+                    "net_profit": net_p,
+                    "notes": (tf_notes.value or "").strip(),
+                }
+                if existing:
+                    client.update_order(int(existing["id"]), payload)
+                else:
+                    client.insert_order(payload)
+                close_dialog(dlg)
                 refresh_data()
-                notify("Замовлення додано")
+                notify("Замовлення збережено")
             except Exception as ex:
                 notify(f"Помилка: {ex}", is_error=True)
 
+        recompute_preview()
         dlg = ft.AlertDialog(
-            title=ft.Text("Нове замовлення"),
+            title=ft.Text(f"Редагування замовлення #{existing['id']}" if existing else "Нове замовлення"),
             content=ft.Column(
-                [dd_prod, tf_sku, tf_name, tf_qty, dd_deliv, tf_drop, tf_sell, tf_ttn, tf_client],
+                [
+                    dd_prod,
+                    tf_sku,
+                    tf_name,
+                    tf_qty,
+                    dd_deliv,
+                    dd_status,
+                    tf_ttn,
+                    tf_drop_id,
+                    tf_client,
+                    tf_drop_p,
+                    tf_sell_p,
+                    tf_fee,
+                    tf_prepay,
+                    tf_loss,
+                    tf_notes,
+                    profit_preview,
+                ],
                 tight=True,
                 scroll=ft.ScrollMode.AUTO,
-                height=420,
+                height=440,
                 spacing=8,
             ),
             actions=[
-                ft.TextButton("Скасувати", on_click=lambda _: setattr(dlg, "open", False) or page.update()),
+                ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
                 ft.FilledButton("Зберегти", on_click=save_ord),
             ],
         )
-        page.dialog = dlg
-        dlg.open = True
-        page.update()
+        show_dialog(dlg)
 
-    def open_new_product_dialog() -> None:
-        tf_sku = ft.TextField(label="Артикул dropt.in.ua")
-        tf_name = ft.TextField(label="Назва товару")
-        tf_drop = ft.TextField(label="Ціна закупки (грн)", keyboard_type=ft.KeyboardType.NUMBER)
-        tf_sell = ft.TextField(label="Ціна продажу OLX (грн)", keyboard_type=ft.KeyboardType.NUMBER)
-        tf_notes = ft.TextField(label="Примітка")
+    def confirm_delete_order(order_id: int) -> None:
+        dlg = ft.AlertDialog(
+            title=ft.Text("Підтвердження"),
+            content=ft.Text(f"Видалити замовлення #{order_id}?"),
+            actions=[
+                ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
+                ft.FilledButton(
+                    "Видалити",
+                    bgcolor=ft.Colors.RED_700,
+                    on_click=lambda _: (
+                        close_dialog(dlg),
+                        client and client.delete_order(order_id),
+                        refresh_data(),
+                        notify(f"Замовлення #{order_id} видалено"),
+                    ),
+                ),
+            ],
+        )
+        show_dialog(dlg)
+
+    def open_product_form(existing: dict | None = None) -> None:
+        tf_sku = ft.TextField(label="Артикул (dropt.in.ua)", value=str(existing.get("sku", "")) if existing else "")
+        tf_name = ft.TextField(label="Назва товару", value=str(existing.get("name", "")) if existing else "")
+        tf_drop = ft.TextField(
+            label="Ціна закупки (дроп)",
+            value=str(existing.get("drop_price", 0)) if existing else "0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
+        tf_sell = ft.TextField(
+            label="Ціна продажу (OLX)",
+            value=str(existing.get("sell_price", 0)) if existing else "0",
+            keyboard_type=ft.KeyboardType.NUMBER,
+        )
+        tf_notes = ft.TextField(label="Примітка", value=str(existing.get("notes", "")) if existing else "")
 
         def save_p(_):
             if not client:
+                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях", is_error=True)
                 return
-            if not (tf_name.value or "").strip():
-                notify("Вкажіть назву", is_error=True)
+            name_val = (tf_name.value or "").strip()
+            if not name_val:
+                notify("Вкажіть назву товару", is_error=True)
                 return
             try:
-                client.insert_product(
-                    {
-                        "sku": (tf_sku.value or "").strip(),
-                        "name": (tf_name.value or "").strip(),
-                        "drop_price": float(tf_drop.value or 0),
-                        "sell_price": float(tf_sell.value or 0),
-                        "notes": (tf_notes.value or "").strip(),
-                    }
-                )
-                dlg.open = False
-                page.update()
+                payload = {
+                    "sku": (tf_sku.value or "").strip(),
+                    "name": name_val,
+                    "drop_price": _to_float(tf_drop.value, 0.0),
+                    "sell_price": _to_float(tf_sell.value, 0.0),
+                    "notes": (tf_notes.value or "").strip(),
+                }
+                if existing:
+                    client.update_product(int(existing["id"]), payload)
+                else:
+                    client.insert_product(payload)
+                close_dialog(dlg)
                 refresh_data()
-                notify("Товар додано")
+                notify("Товар збережено")
             except Exception as ex:
                 notify(f"Помилка: {ex}", is_error=True)
 
         dlg = ft.AlertDialog(
-            title=ft.Text("Новий товар"),
+            title=ft.Text("Редагування товару" if existing else "Новий товар у каталозі"),
             content=ft.Column([tf_sku, tf_name, tf_drop, tf_sell, tf_notes], tight=True, spacing=8),
             actions=[
-                ft.TextButton("Скасувати", on_click=lambda _: setattr(dlg, "open", False) or page.update()),
+                ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
                 ft.FilledButton("Зберегти", on_click=save_p),
             ],
         )
-        page.dialog = dlg
-        dlg.open = True
-        page.update()
+        show_dialog(dlg)
 
-    def open_expense_dialog(existing: dict | None = None) -> None:
+    def confirm_delete_product(prod_id: int) -> None:
+        dlg = ft.AlertDialog(
+            title=ft.Text("Підтвердження"),
+            content=ft.Text("Видалити товар із каталогу?"),
+            actions=[
+                ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
+                ft.FilledButton(
+                    "Видалити",
+                    bgcolor=ft.Colors.RED_700,
+                    on_click=lambda _: (
+                        close_dialog(dlg),
+                        client and client.delete_product(prod_id),
+                        refresh_data(),
+                        notify("Товар видалено"),
+                    ),
+                ),
+            ],
+        )
+        show_dialog(dlg)
+
+    def open_expense_form(existing: dict | None = None) -> None:
+        tf_dt = ft.TextField(
+            label="Дата та час (РРРР-ММ-ДД ГГ:ХХ)",
+            value=str(existing.get("created_at", "")) if existing else datetime.now().strftime("%Y-%m-%d %H:%M"),
+        )
         tf_cat = ft.TextField(
-            label="Категорія",
+            label="Категорія витрат",
             value=str(existing.get("category", "Реклама / Підняття OLX")) if existing else "Реклама / Підняття OLX",
         )
         tf_amt = ft.TextField(
@@ -638,113 +889,204 @@ def main(page: ft.Page) -> None:
             keyboard_type=ft.KeyboardType.NUMBER,
         )
         tf_desc = ft.TextField(
-            label="Опис",
+            label="Коментар / опис",
             value=str(existing.get("description", "")) if existing else "",
         )
 
         def save_e(_):
             if not client:
+                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях", is_error=True)
+                return
+            dt_val = (tf_dt.value or "").strip()
+            if parse_record_date(dt_val) is None:
+                notify("Вкажіть коректну дату у форматі РРРР-ММ-ДД ГГ:ХХ", is_error=True)
+                return
+            cat_val = (tf_cat.value or "").strip()
+            if not cat_val:
+                notify("Вкажіть категорію витрат", is_error=True)
+                return
+            amt_val = _to_float(tf_amt.value, 0.0)
+            if amt_val <= 0:
+                notify("Вкажіть суму більше 0", is_error=True)
                 return
             try:
-                amt = float(tf_amt.value or 0)
-                if amt <= 0:
-                    notify("Вкажіть суму більше 0", is_error=True)
-                    return
+                payload = {
+                    "created_at": dt_val,
+                    "category": cat_val,
+                    "amount": amt_val,
+                    "description": (tf_desc.value or "").strip(),
+                }
                 if existing:
-                    client.update_expense(
-                        int(existing["id"]),
-                        (tf_cat.value or "").strip(),
-                        amt,
-                        (tf_desc.value or "").strip(),
-                    )
+                    client.update_expense(int(existing["id"]), payload)
                 else:
-                    client.insert_expense(
-                        {
-                            "category": (tf_cat.value or "").strip(),
-                            "amount": amt,
-                            "description": (tf_desc.value or "").strip(),
-                        }
-                    )
-                dlg.open = False
-                page.update()
+                    client.insert_expense(payload)
+                close_dialog(dlg)
                 refresh_data()
                 notify("Витрату збережено")
             except Exception as ex:
                 notify(f"Помилка: {ex}", is_error=True)
 
         dlg = ft.AlertDialog(
-            title=ft.Text("Редагувати витрату" if existing else "Нова витрата"),
-            content=ft.Column([tf_cat, tf_amt, tf_desc], tight=True, spacing=8),
+            title=ft.Text("Редагування витрати" if existing else "Нова витрата / коригування"),
+            content=ft.Column([tf_dt, tf_cat, tf_amt, tf_desc], tight=True, spacing=8),
             actions=[
-                ft.TextButton("Скасувати", on_click=lambda _: setattr(dlg, "open", False) or page.update()),
+                ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
                 ft.FilledButton("Зберегти", on_click=save_e),
             ],
         )
-        page.dialog = dlg
-        dlg.open = True
-        page.update()
+        show_dialog(dlg)
+
+    def confirm_delete_expense(exp_id: int) -> None:
+        dlg = ft.AlertDialog(
+            title=ft.Text("Підтвердження"),
+            content=ft.Text("Видалити запис про витрату?"),
+            actions=[
+                ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
+                ft.FilledButton(
+                    "Видалити",
+                    bgcolor=ft.Colors.RED_700,
+                    on_click=lambda _: (
+                        close_dialog(dlg),
+                        client and client.delete_expense(exp_id),
+                        refresh_data(),
+                        notify("Витрату видалено"),
+                    ),
+                ),
+            ],
+        )
+        show_dialog(dlg)
+
+    def filtered_orders() -> list[dict]:
+        q = search_query.strip().lower()
+        res = []
+        for o in orders_cache:
+            if status_filter != "Усі статуси" and o.get("status") != status_filter:
+                continue
+            if q:
+                hay = " ".join(
+                    [
+                        str(o.get("product_name", "")),
+                        str(o.get("sku", "")),
+                        str(o.get("ttn", "")),
+                        str(o.get("client_info", "")),
+                        str(o.get("drop_order_id", "")),
+                    ]
+                ).lower()
+                if q not in hay:
+                    continue
+            res.append(o)
+        return res
 
     def render_tab() -> None:
         content_col.controls.clear()
 
         if current_tab == 0:
-            content_col.controls.append(
-                ft.Row([ft.FilledButton("+ Нове замовлення", on_click=lambda _: open_new_order_dialog())])
+            dd_st = ft.Dropdown(
+                label="Статус",
+                value=status_filter,
+                options=[ft.dropdown.Option("Усі статуси")] + [ft.dropdown.Option(s) for s in ORDER_STATUSES],
+                expand=True,
             )
-            if not orders_cache:
-                content_col.controls.append(ft.Text("Замовлень поки немає.", size=12, color=ft.Colors.GREY_400))
-            for o in orders_cache:
+            tf_search = ft.TextField(
+                label="Пошук (ТТН, арт., товар, клієнт)",
+                value=search_query,
+                expand=True,
+            )
+
+            def on_st_change(e):
+                nonlocal status_filter
+                status_filter = e.control.value or "Усі статуси"
+                render_tab()
+
+            def on_search_change(e):
+                nonlocal search_query
+                search_query = e.control.value or ""
+                render_tab()
+
+            dd_st.on_change = on_st_change
+            tf_search.on_change = on_search_change
+
+            content_col.controls.extend(
+                [
+                    ft.Row([ft.FilledButton("+ Нове замовлення", on_click=lambda _: open_order_form(None))]),
+                    ft.Row([dd_st, tf_search], spacing=8),
+                ]
+            )
+
+            vis_orders = filtered_orders()
+            if not vis_orders:
+                content_col.controls.append(ft.Text("Замовлень за фільтром немає.", size=12, color=ft.Colors.GREY_400))
+
+            for o in vis_orders:
                 net = float(o.get("net_profit", 0))
-                title_txt = ft.Text(
-                    f"#{o['id']} [{o.get('sku', '')}] {o.get('product_name', '')}",
-                    weight=ft.FontWeight.BOLD,
-                    expand=True,
-                )
-                sum_txt = ft.Text(
-                    f"{net:+.2f} грн",
-                    color=ft.Colors.GREEN_400 if net >= 0 else ft.Colors.RED_400,
-                    weight=ft.FontWeight.BOLD,
-                    max_lines=1,
-                )
-                card = ft.Card(
-                    content=ft.Container(
-                        padding=10,
-                        content=ft.Column(
-                            [
-                                ft.Row(
-                                    [title_txt, sum_txt],
-                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                    vertical_alignment=ft.CrossAxisAlignment.START,
-                                    spacing=8,
-                                ),
-                                ft.Text(
-                                    f"Статус: {o.get('status', '')} | {o.get('delivery_type', '')}",
-                                    size=12,
-                                    color=ft.Colors.GREY_300,
-                                ),
-                                ft.Text(
-                                    f"ТТН: {o.get('ttn') or '—'} | {o.get('client_info') or '—'}",
-                                    size=12,
-                                    color=ft.Colors.GREY_400,
-                                ),
-                                ft.Row(
-                                    [
-                                        ft.OutlinedButton("Статус / ТТН", on_click=lambda _, item=o: open_status_dialog(item)),
-                                        ft.OutlinedButton("Копіювати дропу", on_click=lambda _, item=o: copy_drop_text(item)),
-                                    ],
-                                    spacing=8,
-                                    wrap=True,
-                                ),
-                            ],
-                            spacing=4,
-                        ),
+                qty = int(o.get("qty", 1))
+                drop_total = float(o.get("drop_price", 0)) * qty
+                sell_total = float(o.get("sell_price", 0)) * qty
+                fee_total = float(o.get("olx_fee", 0))
+
+                content_col.controls.append(
+                    ft.Card(
+                        content=ft.Container(
+                            padding=10,
+                            content=ft.Column(
+                                [
+                                    ft.Row(
+                                        [
+                                            ft.Text(
+                                                f"#{o['id']} [{o.get('sku', '')}] {o.get('product_name', '')} ×{qty}",
+                                                weight=ft.FontWeight.BOLD,
+                                                expand=True,
+                                            ),
+                                            ft.Text(
+                                                f"{net:+.2f} грн",
+                                                color=ft.Colors.GREEN_400 if net >= 0 else ft.Colors.RED_400,
+                                                weight=ft.FontWeight.BOLD,
+                                                max_lines=1,
+                                            ),
+                                        ],
+                                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                        vertical_alignment=ft.CrossAxisAlignment.START,
+                                        spacing=8,
+                                    ),
+                                    ft.Text(
+                                        f"Дата: {o.get('created_at', '')} | {o.get('status', '')}",
+                                        size=12,
+                                        color=ft.Colors.GREY_300,
+                                    ),
+                                    ft.Text(
+                                        f"Тип: {o.get('delivery_type', '')} | Закуп: {drop_total:.0f} | Продаж: {sell_total:.0f} | Комісія: {fee_total:.0f}",
+                                        size=12,
+                                        color=ft.Colors.GREY_300,
+                                    ),
+                                    ft.Text(
+                                        f"ТТН: {o.get('ttn') or '—'} | № дроп: {o.get('drop_order_id') or '—'}",
+                                        size=12,
+                                        color=ft.Colors.GREY_400,
+                                    ),
+                                    ft.Text(
+                                        f"Отримувач: {o.get('client_info') or '—'}",
+                                        size=12,
+                                        color=ft.Colors.GREY_400,
+                                    ),
+                                    ft.Row(
+                                        [
+                                            ft.OutlinedButton("Редагувати", on_click=lambda _, item=o: open_order_form(item)),
+                                            ft.OutlinedButton("Заявка дропу", on_click=lambda _, item=o: open_drop_copy_dialog(item)),
+                                            ft.OutlinedButton("Видалити", on_click=lambda _, oid=int(o["id"]): confirm_delete_order(oid)),
+                                        ],
+                                        spacing=6,
+                                        wrap=True,
+                                    ),
+                                ],
+                                spacing=4,
+                            ),
+                        )
                     )
                 )
-                content_col.controls.append(card)
 
         elif current_tab == 1:
             content_col.controls.append(
-                ft.Row([ft.FilledButton("+ Додати товар", on_click=lambda _: open_new_product_dialog())])
+                ft.Row([ft.FilledButton("+ Додати товар у каталог", on_click=lambda _: open_product_form(None))])
             )
             if not products_cache:
                 content_col.controls.append(ft.Text("Каталог порожній.", size=12, color=ft.Colors.GREY_400))
@@ -760,8 +1102,18 @@ def main(page: ft.Page) -> None:
                                 [
                                     ft.Text(f"[{p.get('sku', '')}] {p.get('name', '')}", weight=ft.FontWeight.BOLD),
                                     ft.Text(
-                                        f"Дроп: {drop:.0f} грн | OLX: {sell:.0f} грн | Маржа: {margin:+.2f} грн",
+                                        f"Закупка: {drop:.2f} грн | Продаж OLX: {sell:.2f} грн | Маржа: {margin:+.2f} грн",
                                         size=12,
+                                        color=ft.Colors.GREEN_400 if margin > 0 else ft.Colors.RED_400,
+                                    ),
+                                    ft.Text(f"Примітка: {p.get('notes') or '—'}", size=12, color=ft.Colors.GREY_400),
+                                    ft.Row(
+                                        [
+                                            ft.OutlinedButton("Редагувати", on_click=lambda _, item=p: open_product_form(item)),
+                                            ft.OutlinedButton("Видалити", on_click=lambda _, pid=int(p["id"]): confirm_delete_product(pid)),
+                                        ],
+                                        spacing=6,
+                                        wrap=True,
                                     ),
                                 ],
                                 spacing=4,
@@ -771,8 +1123,16 @@ def main(page: ft.Page) -> None:
                 )
 
         elif current_tab == 2:
+            exp_total = sum(float(e.get("amount", 0)) for e in expenses_cache)
             content_col.controls.append(
-                ft.Row([ft.FilledButton("+ Додати витрату", on_click=lambda _: open_expense_dialog(None))])
+                ft.Row(
+                    [
+                        ft.FilledButton("+ Додати витрату", on_click=lambda _: open_expense_form(None)),
+                        ft.Text(f"Усього витрат: {exp_total:.2f} грн", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_400),
+                    ],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    wrap=True,
+                )
             )
             if not expenses_cache:
                 content_col.controls.append(ft.Text("Витрат поки немає.", size=12, color=ft.Colors.GREY_400))
@@ -781,26 +1141,26 @@ def main(page: ft.Page) -> None:
                     ft.Card(
                         content=ft.Container(
                             padding=10,
-                            content=ft.Row(
+                            content=ft.Column(
                                 [
-                                    ft.Column(
+                                    ft.Row(
                                         [
-                                            ft.Text(
-                                                f"{e.get('category', '')} — {float(e.get('amount', 0)):.2f} грн",
-                                                weight=ft.FontWeight.BOLD,
-                                            ),
-                                            ft.Text(
-                                                f"{e.get('created_at', '')} | {e.get('description', '')}",
-                                                size=12,
-                                                color=ft.Colors.GREY_400,
-                                            ),
+                                            ft.Text(str(e.get("category", "")), weight=ft.FontWeight.BOLD, expand=True),
+                                            ft.Text(f"{float(e.get('amount', 0)):.2f} грн", weight=ft.FontWeight.BOLD, color=ft.Colors.RED_400),
                                         ],
-                                        spacing=2,
-                                        expand=True,
+                                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                     ),
-                                    ft.IconButton(icon=ft.Icons.EDIT, on_click=lambda _, item=e: open_expense_dialog(item)),
+                                    ft.Text(f"{e.get('created_at', '')} | {e.get('description') or '—'}", size=12, color=ft.Colors.GREY_400),
+                                    ft.Row(
+                                        [
+                                            ft.OutlinedButton("Редагувати", on_click=lambda _, item=e: open_expense_form(item)),
+                                            ft.OutlinedButton("Видалити", on_click=lambda _, eid=int(e["id"]): confirm_delete_expense(eid)),
+                                        ],
+                                        spacing=6,
+                                        wrap=True,
+                                    ),
                                 ],
-                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                spacing=4,
                             ),
                         )
                     )
@@ -823,6 +1183,9 @@ def main(page: ft.Page) -> None:
                 if saved_dsn:
                     client = PgClient(saved_dsn, saved_schema)
                     refresh_data()
+                else:
+                    client = None
+                    notify("Вкажіть DATABASE_URL", is_error=True)
 
             content_col.controls.extend([tf_dsn, tf_sch, ft.FilledButton("Зберегти та підключити", on_click=save_cfg)])
 
@@ -854,9 +1217,24 @@ def main(page: ft.Page) -> None:
         width=175,
     )
 
+    tf_from = ft.TextField(label="Від (РРРР-ММ-ДД)", value=custom_from_str, expand=True)
+    tf_to = ft.TextField(label="До (РРРР-ММ-ДД)", value=custom_to_str, expand=True)
+
+    def on_custom_dates_change(_=None):
+        nonlocal custom_from_str, custom_to_str
+        custom_from_str = (tf_from.value or "").strip()
+        custom_to_str = (tf_to.value or "").strip()
+        recalc_kpis()
+        page.update()
+
+    tf_from.on_change = on_custom_dates_change
+    tf_to.on_change = on_custom_dates_change
+    custom_dates_row.controls.extend([tf_from, tf_to])
+
     def on_period_change(e):
         nonlocal current_period
         current_period = e.control.value or "За весь час"
+        custom_dates_row.visible = current_period == "За обрані дати"
         recalc_kpis()
         page.update()
 
@@ -886,6 +1264,7 @@ def main(page: ft.Page) -> None:
             ],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         ),
+        custom_dates_row,
         status_banner,
         ft.Row(
             [

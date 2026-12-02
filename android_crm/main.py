@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import ssl
@@ -11,6 +12,7 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+CONFIG_FILE = BASE_DIR / "aiven_config.json"
 
 ORDER_STATUSES = [
     "Нове (очікує ТТН/аванс)",
@@ -45,6 +47,32 @@ def normalize_dsn(raw_url: str) -> str:
 def sanitize_schema(raw_schema: str) -> str:
     s = (raw_schema or "drop_crm").strip()
     return s if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s) else "drop_crm"
+
+
+def _load_saved_config() -> tuple[str, str]:
+    default_dsn = os.getenv("DATABASE_URL", "")
+    default_schema = os.getenv("PG_SCHEMA", "drop_crm")
+    if CONFIG_FILE.is_file():
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            return (
+                str(data.get("dsn") or default_dsn).strip(),
+                sanitize_schema(str(data.get("schema") or default_schema)),
+            )
+        except Exception:
+            pass
+    return default_dsn.strip(), sanitize_schema(default_schema)
+
+
+def _save_config(dsn: str, schema: str) -> None:
+    CONFIG_FILE.write_text(
+        json.dumps(
+            {"dsn": dsn.strip(), "schema": sanitize_schema(schema)},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 def calc_olx_fee(sell_price: float, delivery_type: str) -> float:
@@ -320,8 +348,7 @@ def main(page: ft.Page) -> None:
             page.window.icon = str(icon_candidate)
             break
 
-    saved_dsn = page.client_storage.get("aiven_dsn") or os.getenv("DATABASE_URL", "")
-    saved_schema = page.client_storage.get("aiven_schema") or os.getenv("PG_SCHEMA", "drop_crm")
+    saved_dsn, saved_schema = _load_saved_config()
 
     client: PgClient | None = None
     if saved_dsn.strip():
@@ -582,9 +609,20 @@ def main(page: ft.Page) -> None:
                     notify("Вкажіть суму більше 0", is_error=True)
                     return
                 if existing:
-                    client.update_expense(int(existing["id"]), (tf_cat.value or "").strip(), amt, (tf_desc.value or "").strip())
+                    client.update_expense(
+                        int(existing["id"]),
+                        (tf_cat.value or "").strip(),
+                        amt,
+                        (tf_desc.value or "").strip(),
+                    )
                 else:
-                    client.insert_expense({"category": (tf_cat.value or "").strip(), "amount": amt, "description": (tf_desc.value or "").strip()})
+                    client.insert_expense(
+                        {
+                            "category": (tf_cat.value or "").strip(),
+                            "amount": amt,
+                            "description": (tf_desc.value or "").strip(),
+                        }
+                    )
                 dlg.open = False
                 page.update()
                 refresh_data()
@@ -620,13 +658,28 @@ def main(page: ft.Page) -> None:
                             [
                                 ft.Row(
                                     [
-                                        ft.Text(f"#{o['id']} [{o.get('sku', '')}] {o.get('product_name', '')}", weight=ft.FontWeight.BOLD),
-                                        ft.Text(f"{net:+.2f} грн", color=ft.Colors.GREEN_400 if net >= 0 else ft.Colors.RED_400, weight=ft.FontWeight.BOLD),
+                                        ft.Text(
+                                            f"#{o['id']} [{o.get('sku', '')}] {o.get('product_name', '')}",
+                                            weight=ft.FontWeight.BOLD,
+                                        ),
+                                        ft.Text(
+                                            f"{net:+.2f} грн",
+                                            color=ft.Colors.GREEN_400 if net >= 0 else ft.Colors.RED_400,
+                                            weight=ft.FontWeight.BOLD,
+                                        ),
                                     ],
                                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                 ),
-                                ft.Text(f"Статус: {o.get('status', '')} | {o.get('delivery_type', '')}", size=12, color=ft.Colors.GREY_300),
-                                ft.Text(f"ТТН: {o.get('ttn') or '—'} | {o.get('client_info') or '—'}", size=12, color=ft.Colors.GREY_400),
+                                ft.Text(
+                                    f"Статус: {o.get('status', '')} | {o.get('delivery_type', '')}",
+                                    size=12,
+                                    color=ft.Colors.GREY_300,
+                                ),
+                                ft.Text(
+                                    f"ТТН: {o.get('ttn') or '—'} | {o.get('client_info') or '—'}",
+                                    size=12,
+                                    color=ft.Colors.GREY_400,
+                                ),
                                 ft.Row(
                                     [
                                         ft.OutlinedButton("Статус / ТТН", on_click=lambda _, item=o: open_status_dialog(item)),
@@ -656,7 +709,10 @@ def main(page: ft.Page) -> None:
                             content=ft.Column(
                                 [
                                     ft.Text(f"[{p.get('sku', '')}] {p.get('name', '')}", weight=ft.FontWeight.BOLD),
-                                    ft.Text(f"Дроп: {drop:.0f} грн | OLX: {sell:.0f} грн | Маржа: {margin:+.2f} грн", size=12),
+                                    ft.Text(
+                                        f"Дроп: {drop:.0f} грн | OLX: {sell:.0f} грн | Маржа: {margin:+.2f} грн",
+                                        size=12,
+                                    ),
                                 ],
                                 spacing=4,
                             ),
@@ -677,8 +733,15 @@ def main(page: ft.Page) -> None:
                                 [
                                     ft.Column(
                                         [
-                                            ft.Text(f"{e.get('category', '')} — {float(e.get('amount', 0)):.2f} грн", weight=ft.FontWeight.BOLD),
-                                            ft.Text(f"{e.get('created_at', '')} | {e.get('description', '')}", size=12, color=ft.Colors.GREY_400),
+                                            ft.Text(
+                                                f"{e.get('category', '')} — {float(e.get('amount', 0)):.2f} грн",
+                                                weight=ft.FontWeight.BOLD,
+                                            ),
+                                            ft.Text(
+                                                f"{e.get('created_at', '')} | {e.get('description', '')}",
+                                                size=12,
+                                                color=ft.Colors.GREY_400,
+                                            ),
                                         ],
                                         spacing=2,
                                         expand=True,
@@ -692,15 +755,19 @@ def main(page: ft.Page) -> None:
                 )
 
         elif current_tab == 3:
-            tf_dsn = ft.TextField(label="Aiven DATABASE_URL", value=saved_dsn, password=True, can_reveal_password=True)
+            tf_dsn = ft.TextField(
+                label="Aiven DATABASE_URL",
+                value=saved_dsn,
+                password=True,
+                can_reveal_password=True,
+            )
             tf_sch = ft.TextField(label="Схема PostgreSQL", value=saved_schema)
 
             def save_cfg(_):
                 nonlocal client, saved_dsn, saved_schema
                 saved_dsn = (tf_dsn.value or "").strip()
                 saved_schema = sanitize_schema(tf_sch.value or "drop_crm")
-                page.client_storage.set("aiven_dsn", saved_dsn)
-                page.client_storage.set("aiven_schema", saved_schema)
+                _save_config(saved_dsn, saved_schema)
                 if saved_dsn:
                     client = PgClient(saved_dsn, saved_schema)
                     refresh_data()

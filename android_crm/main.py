@@ -477,11 +477,28 @@ def main(page: ft.Page) -> None:
         page.update()
 
     def close_dialog(dlg: ft.AlertDialog) -> None:
+        try:
+            if hasattr(page, "pop_dialog"):
+                page.pop_dialog()
+                page.update()
+                return
+        except Exception:
+            pass
         dlg.open = False
+        if dlg in page.overlay:
+            page.overlay.remove(dlg)
         page.update()
 
     def show_dialog(dlg: ft.AlertDialog) -> None:
-        page.dialog = dlg
+        try:
+            if hasattr(page, "show_dialog"):
+                page.show_dialog(dlg)
+                page.update()
+                return
+        except Exception:
+            pass
+        if dlg not in page.overlay:
+            page.overlay.append(dlg)
         dlg.open = True
         page.update()
 
@@ -784,21 +801,19 @@ def main(page: ft.Page) -> None:
         show_dialog(dlg)
 
     def confirm_delete_order(order_id: int) -> None:
+        def do_del(_):
+            close_dialog(dlg)
+            if client:
+                client.delete_order(order_id)
+                refresh_data()
+                notify(f"Замовлення #{order_id} видалено")
+
         dlg = ft.AlertDialog(
             title=ft.Text("Підтвердження"),
             content=ft.Text(f"Видалити замовлення #{order_id}?"),
             actions=[
                 ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
-                ft.FilledButton(
-                    "Видалити",
-                    bgcolor=ft.Colors.RED_700,
-                    on_click=lambda _: (
-                        close_dialog(dlg),
-                        client and client.delete_order(order_id),
-                        refresh_data(),
-                        notify(f"Замовлення #{order_id} видалено"),
-                    ),
-                ),
+                ft.FilledButton("Видалити", bgcolor=ft.Colors.RED_700, on_click=do_del),
             ],
         )
         show_dialog(dlg)
@@ -855,21 +870,19 @@ def main(page: ft.Page) -> None:
         show_dialog(dlg)
 
     def confirm_delete_product(prod_id: int) -> None:
+        def do_del(_):
+            close_dialog(dlg)
+            if client:
+                client.delete_product(prod_id)
+                refresh_data()
+                notify("Товар видалено")
+
         dlg = ft.AlertDialog(
             title=ft.Text("Підтвердження"),
             content=ft.Text("Видалити товар із каталогу?"),
             actions=[
                 ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
-                ft.FilledButton(
-                    "Видалити",
-                    bgcolor=ft.Colors.RED_700,
-                    on_click=lambda _: (
-                        close_dialog(dlg),
-                        client and client.delete_product(prod_id),
-                        refresh_data(),
-                        notify("Товар видалено"),
-                    ),
-                ),
+                ft.FilledButton("Видалити", bgcolor=ft.Colors.RED_700, on_click=do_del),
             ],
         )
         show_dialog(dlg)
@@ -937,21 +950,19 @@ def main(page: ft.Page) -> None:
         show_dialog(dlg)
 
     def confirm_delete_expense(exp_id: int) -> None:
+        def do_del(_):
+            close_dialog(dlg)
+            if client:
+                client.delete_expense(exp_id)
+                refresh_data()
+                notify("Витрату видалено")
+
         dlg = ft.AlertDialog(
             title=ft.Text("Підтвердження"),
             content=ft.Text("Видалити запис про витрату?"),
             actions=[
                 ft.TextButton("Скасувати", on_click=lambda _: close_dialog(dlg)),
-                ft.FilledButton(
-                    "Видалити",
-                    bgcolor=ft.Colors.RED_700,
-                    on_click=lambda _: (
-                        close_dialog(dlg),
-                        client and client.delete_expense(exp_id),
-                        refresh_data(),
-                        notify("Витрату видалено"),
-                    ),
-                ),
+                ft.FilledButton("Видалити", bgcolor=ft.Colors.RED_700, on_click=do_del),
             ],
         )
         show_dialog(dlg)

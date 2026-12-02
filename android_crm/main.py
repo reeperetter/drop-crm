@@ -158,7 +158,7 @@ class PgClient:
             port=parsed.port or 5432,
             database=(parsed.path or "/defaultdb").lstrip("/") or "defaultdb",
             ssl_context=ssl_ctx,
-            timeout=10,
+            timeout=15,
         )
 
     def connect(self):
@@ -358,14 +358,17 @@ def main(page: ft.Page) -> None:
     products_cache: list[dict] = []
     expenses_cache: list[dict] = []
     current_tab = 0
-    current_period = "За поточний місяць"
+    current_period = "За весь час"
+
+    status_banner = ft.Text(
+        "БД: не налаштовано (перейдіть у вкладку Aiven)",
+        size=11,
+        color=ft.Colors.GREY_400,
+    )
 
     def notify(msg: str, is_error: bool = False) -> None:
-        page.snack_bar = ft.SnackBar(
-            content=ft.Text(msg),
-            bgcolor=ft.Colors.RED_800 if is_error else ft.Colors.GREEN_800,
-        )
-        page.snack_bar.open = True
+        status_banner.value = msg
+        status_banner.color = ft.Colors.RED_400 if is_error else ft.Colors.GREEN_400
         page.update()
 
     kpi_profit = ft.Text("+0.00 грн", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_400)
@@ -649,6 +652,8 @@ def main(page: ft.Page) -> None:
             content_col.controls.append(
                 ft.Row([ft.FilledButton("+ Нове замовлення", on_click=lambda _: open_new_order_dialog())])
             )
+            if not orders_cache:
+                content_col.controls.append(ft.Text("Замовлень поки немає.", size=12, color=ft.Colors.GREY_400))
             for o in orders_cache:
                 net = float(o.get("net_profit", 0))
                 card = ft.Card(
@@ -698,6 +703,8 @@ def main(page: ft.Page) -> None:
             content_col.controls.append(
                 ft.Row([ft.FilledButton("+ Додати товар", on_click=lambda _: open_new_product_dialog())])
             )
+            if not products_cache:
+                content_col.controls.append(ft.Text("Каталог порожній.", size=12, color=ft.Colors.GREY_400))
             for p in products_cache:
                 sell = float(p.get("sell_price", 0))
                 drop = float(p.get("drop_price", 0))
@@ -724,6 +731,8 @@ def main(page: ft.Page) -> None:
             content_col.controls.append(
                 ft.Row([ft.FilledButton("+ Додати витрату", on_click=lambda _: open_expense_dialog(None))])
             )
+            if not expenses_cache:
+                content_col.controls.append(ft.Text("Витрат поки немає.", size=12, color=ft.Colors.GREY_400))
             for e in expenses_cache:
                 content_col.controls.append(
                     ft.Card(
@@ -771,7 +780,6 @@ def main(page: ft.Page) -> None:
                 if saved_dsn:
                     client = PgClient(saved_dsn, saved_schema)
                     refresh_data()
-                    notify("Підключення збережено")
 
             content_col.controls.extend([tf_dsn, tf_sch, ft.FilledButton("Зберегти та підключити", on_click=save_cfg)])
 
@@ -782,12 +790,19 @@ def main(page: ft.Page) -> None:
         if not client:
             recalc_kpis()
             render_tab()
+            notify("Вкажіть DATABASE_URL на вкладці Aiven", is_error=True)
             return
         try:
             orders_cache, products_cache, expenses_cache = client.fetch_all()
             recalc_kpis()
             render_tab()
+            notify(
+                f"БД ({client.schema}): замовлень {len(orders_cache)}, товарів {len(products_cache)}, витрат {len(expenses_cache)}",
+                is_error=False,
+            )
         except Exception as ex:
+            recalc_kpis()
+            render_tab()
             notify(f"Помилка Aiven: {ex}", is_error=True)
 
     dd_period = ft.Dropdown(
@@ -828,6 +843,7 @@ def main(page: ft.Page) -> None:
             ],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         ),
+        status_banner,
         ft.Row(
             [
                 ft.Container(

@@ -338,6 +338,25 @@ class PgClient:
             conn.close()
 
 
+def _kpi_box(title: str, value_ctrl: ft.Text) -> ft.Container:
+    return ft.Container(
+        expand=True,
+        height=72,
+        padding=ft.padding.symmetric(horizontal=10, vertical=8),
+        bgcolor=ft.Colors.GREY_900,
+        border=ft.border.all(1, ft.Colors.GREY_800),
+        border_radius=8,
+        content=ft.Column(
+            [
+                ft.Text(title, size=11, color=ft.Colors.GREY_400, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                value_ctrl,
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            spacing=2,
+        ),
+    )
+
+
 def main(page: ft.Page) -> None:
     page.title = "Drop CRM (OLX + Aiven)"
     page.theme_mode = ft.ThemeMode.DARK
@@ -375,9 +394,11 @@ def main(page: ft.Page) -> None:
         status_banner.color = ft.Colors.RED_400 if is_error else ft.Colors.GREEN_400
         page.update()
 
-    kpi_profit = ft.Text("+0.00 грн", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_400)
-    kpi_frozen = ft.Text("0.00 грн", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400)
-    kpi_turnover = ft.Text("0 грн", size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_300)
+    kpi_profit = ft.Text("+0.00 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_400, max_lines=1)
+    kpi_frozen = ft.Text("0.00 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400, max_lines=1)
+    kpi_in_work = ft.Text("0.00 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300, max_lines=1)
+    kpi_turnover = ft.Text("0 грн", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_300, max_lines=1)
+    kpi_buyout = ft.Text("100%", size=15, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_200, max_lines=1)
 
     content_col = ft.Column(spacing=10, expand=True)
 
@@ -391,15 +412,30 @@ def main(page: ft.Page) -> None:
         net_hand = paid + ret - exp_sum
 
         frozen = sum(float(o.get("net_profit", 0)) for o in f_orders if o.get("status") == "Отримано (чекаємо виплату)")
+        in_work = sum(
+            float(o.get("net_profit", 0))
+            for o in f_orders
+            if o.get("status") in ("Нове (очікує ТТН/аванс)", "Передано дропу", "У дорозі")
+        )
         turnover = sum(
             float(o.get("sell_price", 0)) * int(o.get("qty", 1))
             for o in f_orders
             if o.get("status") in ("Отримано (чекаємо виплату)", "Закрито (маржу виплачено)")
         )
 
+        completed = sum(
+            1 for o in f_orders if o.get("status") in ("Отримано (чекаємо виплату)", "Закрито (маржу виплачено)")
+        )
+        returned = sum(1 for o in f_orders if o.get("status") == "Повернення / Відмова")
+        total_finished = completed + returned
+        buyout_pct = (completed / total_finished * 100.0) if total_finished > 0 else 100.0
+
         kpi_profit.value = f"{net_hand:+.2f} грн"
+        kpi_profit.color = ft.Colors.GREEN_400 if net_hand >= 0 else ft.Colors.RED_400
         kpi_frozen.value = f"{frozen:.2f} грн"
+        kpi_in_work.value = f"{in_work:.2f} грн"
         kpi_turnover.value = f"{turnover:.0f} грн"
+        kpi_buyout.value = f"{buyout_pct:.0f}% ({completed}/{total_finished})"
 
     def open_status_dialog(order: dict) -> None:
         dd_status = ft.Dropdown(
@@ -660,24 +696,27 @@ def main(page: ft.Page) -> None:
                 content_col.controls.append(ft.Text("Замовлень поки немає.", size=12, color=ft.Colors.GREY_400))
             for o in orders_cache:
                 net = float(o.get("net_profit", 0))
+                title_txt = ft.Text(
+                    f"#{o['id']} [{o.get('sku', '')}] {o.get('product_name', '')}",
+                    weight=ft.FontWeight.BOLD,
+                    expand=True,
+                )
+                sum_txt = ft.Text(
+                    f"{net:+.2f} грн",
+                    color=ft.Colors.GREEN_400 if net >= 0 else ft.Colors.RED_400,
+                    weight=ft.FontWeight.BOLD,
+                    max_lines=1,
+                )
                 card = ft.Card(
                     content=ft.Container(
                         padding=10,
                         content=ft.Column(
                             [
                                 ft.Row(
-                                    [
-                                        ft.Text(
-                                            f"#{o['id']} [{o.get('sku', '')}] {o.get('product_name', '')}",
-                                            weight=ft.FontWeight.BOLD,
-                                        ),
-                                        ft.Text(
-                                            f"{net:+.2f} грн",
-                                            color=ft.Colors.GREEN_400 if net >= 0 else ft.Colors.RED_400,
-                                            weight=ft.FontWeight.BOLD,
-                                        ),
-                                    ],
+                                    [title_txt, sum_txt],
                                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    vertical_alignment=ft.CrossAxisAlignment.START,
+                                    spacing=8,
                                 ),
                                 ft.Text(
                                     f"Статус: {o.get('status', '')} | {o.get('delivery_type', '')}",
@@ -695,6 +734,7 @@ def main(page: ft.Page) -> None:
                                         ft.OutlinedButton("Копіювати дропу", on_click=lambda _, item=o: copy_drop_text(item)),
                                     ],
                                     spacing=8,
+                                    wrap=True,
                                 ),
                             ],
                             spacing=4,
@@ -812,7 +852,7 @@ def main(page: ft.Page) -> None:
     dd_period = ft.Dropdown(
         value=current_period,
         options=[ft.dropdown.Option(m) for m in PERIOD_MODES],
-        width=190,
+        width=175,
     )
 
     def on_period_change(e):
@@ -843,34 +883,23 @@ def main(page: ft.Page) -> None:
         ft.Row(
             [
                 ft.Text("Drop CRM", size=20, weight=ft.FontWeight.BOLD),
-                ft.Row([dd_period, ft.IconButton(icon=ft.Icons.REFRESH, on_click=lambda _: refresh_data())]),
+                ft.Row([dd_period, ft.IconButton(icon=ft.Icons.REFRESH, on_click=lambda _: refresh_data())], spacing=4),
             ],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         ),
         status_banner,
         ft.Row(
             [
-                ft.Container(
-                    expand=True,
-                    padding=8,
-                    bgcolor=ft.Colors.GREY_900,
-                    border_radius=8,
-                    content=ft.Column([ft.Text("Прибуток", size=11, color=ft.Colors.GREY_400), kpi_profit], spacing=2),
-                ),
-                ft.Container(
-                    expand=True,
-                    padding=8,
-                    bgcolor=ft.Colors.GREY_900,
-                    border_radius=8,
-                    content=ft.Column([ft.Text("Очікується", size=11, color=ft.Colors.GREY_400), kpi_frozen], spacing=2),
-                ),
-                ft.Container(
-                    expand=True,
-                    padding=8,
-                    bgcolor=ft.Colors.GREY_900,
-                    border_radius=8,
-                    content=ft.Column([ft.Text("Оборот", size=11, color=ft.Colors.GREY_400), kpi_turnover], spacing=2),
-                ),
+                _kpi_box("Прибуток", kpi_profit),
+                _kpi_box("Очікується", kpi_frozen),
+                _kpi_box("В роботі", kpi_in_work),
+            ],
+            spacing=8,
+        ),
+        ft.Row(
+            [
+                _kpi_box("Оборот", kpi_turnover),
+                _kpi_box("Викуп", kpi_buyout),
             ],
             spacing=8,
         ),

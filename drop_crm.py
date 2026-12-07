@@ -1,12 +1,3 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#     "PySide6>=6.7.0",
-#     "psycopg[binary]>=3.2.0",
-#     "python-dotenv>=1.0.0",
-# ]
-# ///
-
 import csv
 import os
 import re
@@ -17,8 +8,8 @@ from pathlib import Path
 import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
-from PySide6.QtCore import QDate, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import QDate
+from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -44,8 +35,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+
+def _resolve_runtime_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+RUNTIME_DIR = _resolve_runtime_dir()
+for env_candidate in (RUNTIME_DIR / ".env", Path.cwd() / ".env"):
+    if env_candidate.is_file():
+        load_dotenv(env_candidate, override=False)
+        break
+
+
+def _resolve_icon_path() -> Path | None:
+    candidates = [
+        RUNTIME_DIR / "assets" / "icon.png",
+        RUNTIME_DIR / "assets" / "icon.ico",
+        Path(__file__).resolve().parent.parent.parent / "assets" / "icon.png",
+        Path(__file__).resolve().parent.parent.parent / "assets" / "icon.ico",
+    ]
+    if getattr(sys, "_MEIPASS", None):
+        meipass = Path(sys._MEIPASS)
+        candidates.extend([meipass / "assets" / "icon.png", meipass / "assets" / "icon.ico"])
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
 
 RAW_SCHEMA = os.getenv("PG_SCHEMA", "drop_crm").strip()
 SCHEMA = RAW_SCHEMA if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", RAW_SCHEMA) else "drop_crm"
@@ -78,7 +96,7 @@ def get_database_url() -> str:
     url = os.getenv("DATABASE_URL", "").strip()
     if not url:
         raise RuntimeError(
-            f"Не знайдено DATABASE_URL. Створіть файл {BASE_DIR / '.env'} і вкажіть рядок підключення до Aiven PostgreSQL."
+            f"Не знайдено DATABASE_URL. Створіть файл {RUNTIME_DIR / '.env'} і вкажіть рядок підключення до Aiven PostgreSQL."
         )
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://") :]
@@ -144,6 +162,17 @@ class Database:
                     """
                 )
             conn.commit()
+
+    def fetch_snapshot(self) -> tuple[list[dict], list[dict], list[dict]]:
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT * FROM {self.schema}.products ORDER BY id DESC")
+                products = [dict(r) for r in cur.fetchall()]
+                cur.execute(f"SELECT * FROM {self.schema}.orders ORDER BY id DESC")
+                orders = [dict(r) for r in cur.fetchall()]
+                cur.execute(f"SELECT * FROM {self.schema}.expenses ORDER BY id DESC")
+                expenses = [dict(r) for r in cur.fetchall()]
+        return products, orders, expenses
 
 
 def calc_olx_fee(sell_price: float, delivery_type: str) -> float:
@@ -516,11 +545,22 @@ class DropCrmWindow(QMainWindow):
     def __init__(self, db: Database) -> None:
         super().__init__()
         self.db = db
-        self.setWindowTitle(f"OLX + dropt.in.ua CRM  |  Aiven ({self.db.schema})")
+        self.all_orders: list[dict] = []
+        self.all_expenses: list[dict] = []
+        self.all_products: list[dict] = []
+
+        self.setWindowTitle(f"Drop CRM  |  Aiven ({self.db.schema})")
         self.resize(1200, 740)
         self.setMinimumSize(980, 620)
 
         self._apply_dark_theme()
+        icon_path = _resolve_icon_path()
+        if icon_path:
+            icon = QIcon(str(icon_path))
+            self.setWindowIcon(icon)
+            if QApplication.instance():
+                QApplication.instance().setWindowIcon(icon)
+
         self._build_ui()
         self.refresh_all()
 
@@ -622,7 +662,6 @@ class DropCrmWindow(QMainWindow):
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
-        # --- Панель вибору періоду для дашборду ---
         period_frame = QFrame()
         period_frame.setObjectName("FilterPanel")
         period_bar = QHBoxLayout(period_frame)
@@ -668,7 +707,6 @@ class DropCrmWindow(QMainWindow):
 
         root.addWidget(period_frame)
 
-        # --- Верхній KPI-дашборд ---
         kpi_bar = QHBoxLayout()
         c1, self.kpi_net_profit = self._make_kpi_card("Чистий прибуток (за період)", "#4ade80")
         c2, self.kpi_frozen = self._make_kpi_card("Очікується від dropt.in.ua", "#facc15")
@@ -680,7 +718,6 @@ class DropCrmWindow(QMainWindow):
             kpi_bar.addWidget(c)
         root.addLayout(kpi_bar)
 
-        # --- Вкладки ---
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, stretch=1)
 
@@ -715,7 +752,6 @@ class DropCrmWindow(QMainWindow):
             start = date(today.year, 1, 1)
             return start, today, f"{today.year} рік ({start.isoformat()} — {today.isoformat()})"
 
-        # За обрані дати
         d_from = self.date_from_edit.date().toPython()
         d_to = self.date_to_edit.date().toPython()
         if d_from > d_to:
@@ -757,12 +793,12 @@ class DropCrmWindow(QMainWindow):
         self.status_filter = QComboBox()
         self.status_filter.addItem("Усі статуси")
         self.status_filter.addItems(ORDER_STATUSES)
-        self.status_filter.currentTextChanged.connect(self.load_orders)
+        self.status_filter.currentTextChanged.connect(self.render_orders_table)
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Пошук: ТТН, артикул, товар, клієнт...")
         self.search_edit.setMaximumWidth(250)
-        self.search_edit.textChanged.connect(self.load_orders)
+        self.search_edit.textChanged.connect(self.render_orders_table)
 
         bar.addWidget(btn_new)
         bar.addWidget(btn_edit)
@@ -886,9 +922,10 @@ class DropCrmWindow(QMainWindow):
 
     def refresh_all(self) -> None:
         try:
-            self.load_products()
-            self.load_orders()
-            self.load_expenses()
+            self.all_products, self.all_orders, self.all_expenses = self.db.fetch_snapshot()
+            self.render_products_table()
+            self.render_orders_table()
+            self.render_expenses_table()
             self.update_kpis()
         except Exception as exc:
             self._show_db_error("оновлення даних", exc)
@@ -897,22 +934,11 @@ class DropCrmWindow(QMainWindow):
         start_d, end_d, label_text = self._get_period_bounds()
         self.period_hint_lbl.setText(label_text)
 
-        try:
-            with self.db.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM orders")
-                    all_orders = cur.fetchall()
-                    cur.execute("SELECT * FROM expenses")
-                    all_expenses = cur.fetchall()
-        except Exception as exc:
-            self._show_db_error("розрахунок KPI", exc)
-            return
-
-        orders = [o for o in all_orders if self._in_period(str(o["created_at"]), start_d, end_d)]
-        expenses = [e for e in all_expenses if self._in_period(str(e["created_at"]), start_d, end_d)]
+        orders = [o for o in self.all_orders if self._in_period(str(o["created_at"]), start_d, end_d)]
+        expenses = [e for e in self.all_expenses if self._in_period(str(e["created_at"]), start_d, end_d)]
 
         exp_period_sum = sum(float(e["amount"]) for e in expenses)
-        exp_all_sum = sum(float(e["amount"]) for e in all_expenses)
+        exp_all_sum = sum(float(e["amount"]) for e in self.all_expenses)
 
         paid_profit = sum(float(o["net_profit"]) for o in orders if o["status"] == "Закрито (маржу виплачено)")
         return_balance = sum(float(o["net_profit"]) for o in orders if o["status"] == "Повернення / Відмова")
@@ -951,14 +977,9 @@ class DropCrmWindow(QMainWindow):
                 f"Витрати за обраний період: {exp_period_sum:.2f} грн  |  За весь час: {exp_all_sum:.2f} грн"
             )
 
-    def load_products(self) -> None:
-        with self.db.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM products ORDER BY id DESC")
-                rows = cur.fetchall()
-
-        self.products_table.setRowCount(len(rows))
-        for r_idx, row in enumerate(rows):
+    def render_products_table(self) -> None:
+        self.products_table.setRowCount(len(self.all_products))
+        for r_idx, row in enumerate(self.all_products):
             sell_p = float(row["sell_price"])
             drop_p = float(row["drop_price"])
             fee = calc_olx_fee(sell_p, "OLX Доставка")
@@ -986,7 +1007,7 @@ class DropCrmWindow(QMainWindow):
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            "INSERT INTO products (sku, name, drop_price, sell_price, notes) VALUES (%s, %s, %s, %s, %s)",
+                            f"INSERT INTO {self.db.schema}.products (sku, name, drop_price, sell_price, notes) VALUES (%s, %s, %s, %s, %s)",
                             (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"]),
                         )
                     conn.commit()
@@ -999,28 +1020,25 @@ class DropCrmWindow(QMainWindow):
         if row < 0:
             return
         prod_id = int(self.products_table.item(row, 0).text())
-        try:
-            with self.db.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM products WHERE id = %s", (prod_id,))
-                    rec = cur.fetchone()
-            if not rec:
-                return
-            dlg = ProductDialog(self, dict(rec))
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                d = dlg.get_data()
+        rec = next((p for p in self.all_products if int(p["id"]) == prod_id), None)
+        if not rec:
+            return
+        dlg = ProductDialog(self, rec)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            d = dlg.get_data()
+            try:
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            """UPDATE products
+                            f"""UPDATE {self.db.schema}.products
                                SET sku=%s, name=%s, drop_price=%s, sell_price=%s, notes=%s
                                WHERE id=%s""",
                             (d["sku"], d["name"], d["drop_price"], d["sell_price"], d["notes"], prod_id),
                         )
                     conn.commit()
                 self.refresh_all()
-        except Exception as exc:
-            self._show_db_error("редагування товару", exc)
+            except Exception as exc:
+                self._show_db_error("редагування товару", exc)
 
     def delete_product(self) -> None:
         row = self.products_table.currentRow()
@@ -1031,34 +1049,33 @@ class DropCrmWindow(QMainWindow):
             try:
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
-                        cur.execute("DELETE FROM products WHERE id = %s", (prod_id,))
+                        cur.execute(f"DELETE FROM {self.db.schema}.products WHERE id = %s", (prod_id,))
                     conn.commit()
                 self.refresh_all()
             except Exception as exc:
                 self._show_db_error("видалення товару", exc)
 
-    def load_orders(self) -> None:
+    def render_orders_table(self) -> None:
         status_f = self.status_filter.currentText()
         search_q = self.search_edit.text().strip().lower()
 
-        query = "SELECT * FROM orders WHERE 1=1"
-        params: list = []
-        if status_f != "Усі статуси":
-            query += " AND status = %s"
-            params.append(status_f)
-        if search_q:
-            query += (
-                " AND (LOWER(product_name) LIKE %s OR LOWER(sku) LIKE %s"
-                " OR LOWER(ttn) LIKE %s OR LOWER(client_info) LIKE %s)"
-            )
-            like = f"%{search_q}%"
-            params.extend([like, like, like, like])
-        query += " ORDER BY id DESC"
-
-        with self.db.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(query, params)
-                rows = cur.fetchall()
+        rows = []
+        for o in self.all_orders:
+            if status_f != "Усі статуси" and o["status"] != status_f:
+                continue
+            if search_q:
+                hay = " ".join(
+                    [
+                        str(o.get("product_name", "")),
+                        str(o.get("sku", "")),
+                        str(o.get("ttn", "")),
+                        str(o.get("client_info", "")),
+                        str(o.get("drop_order_id", "")),
+                    ]
+                ).lower()
+                if search_q not in hay:
+                    continue
+            rows.append(o)
 
         self.orders_table.setRowCount(len(rows))
         status_colors = {
@@ -1105,15 +1122,7 @@ class DropCrmWindow(QMainWindow):
                 self.orders_table.setItem(r_idx, c_idx, item)
 
     def add_order(self) -> None:
-        try:
-            with self.db.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM products ORDER BY name")
-                    prods = [dict(r) for r in cur.fetchall()]
-        except Exception as exc:
-            self._show_db_error("завантаження каталогу", exc)
-            return
-
+        prods = sorted(self.all_products, key=lambda p: str(p.get("name", "")))
         dlg = OrderDialog(self, prods)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
@@ -1122,7 +1131,7 @@ class DropCrmWindow(QMainWindow):
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            """INSERT INTO orders (
+                            f"""INSERT INTO {self.db.schema}.orders (
                                 created_at, product_id, product_name, sku, qty, delivery_type,
                                 status, ttn, drop_order_id, client_info, drop_price, sell_price,
                                 olx_fee, prepayment, return_loss, net_profit, notes
@@ -1157,22 +1166,18 @@ class DropCrmWindow(QMainWindow):
         if row < 0:
             return
         order_id = int(self.orders_table.item(row, 0).text())
-        try:
-            with self.db.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
-                    rec = cur.fetchone()
-                    cur.execute("SELECT * FROM products ORDER BY name")
-                    prods = [dict(r) for r in cur.fetchall()]
-            if not rec:
-                return
-            dlg = OrderDialog(self, prods, dict(rec))
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                d = dlg.get_data()
+        rec = next((o for o in self.all_orders if int(o["id"]) == order_id), None)
+        if not rec:
+            return
+        prods = sorted(self.all_products, key=lambda p: str(p.get("name", "")))
+        dlg = OrderDialog(self, prods, rec)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            d = dlg.get_data()
+            try:
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            """UPDATE orders SET
+                            f"""UPDATE {self.db.schema}.orders SET
                                 product_id=%s, product_name=%s, sku=%s, qty=%s, delivery_type=%s,
                                 status=%s, ttn=%s, drop_order_id=%s, client_info=%s, drop_price=%s,
                                 sell_price=%s, olx_fee=%s, prepayment=%s, return_loss=%s, net_profit=%s, notes=%s
@@ -1199,8 +1204,8 @@ class DropCrmWindow(QMainWindow):
                         )
                     conn.commit()
                 self.refresh_all()
-        except Exception as exc:
-            self._show_db_error("оновлення замовлення", exc)
+            except Exception as exc:
+                self._show_db_error("оновлення замовлення", exc)
 
     def delete_order(self) -> None:
         row = self.orders_table.currentRow()
@@ -1211,7 +1216,7 @@ class DropCrmWindow(QMainWindow):
             try:
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
-                        cur.execute("DELETE FROM orders WHERE id = %s", (order_id,))
+                        cur.execute(f"DELETE FROM {self.db.schema}.orders WHERE id = %s", (order_id,))
                     conn.commit()
                 self.refresh_all()
             except Exception as exc:
@@ -1223,15 +1228,7 @@ class DropCrmWindow(QMainWindow):
             QMessageBox.information(self, "Підказка", "Оберіть замовлення у таблиці.")
             return
         order_id = int(self.orders_table.item(row, 0).text())
-        try:
-            with self.db.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
-                    o = cur.fetchone()
-        except Exception as exc:
-            self._show_db_error("читання замовлення", exc)
-            return
-
+        o = next((item for item in self.all_orders if int(item["id"]) == order_id), None)
         if not o:
             return
 
@@ -1259,32 +1256,19 @@ class DropCrmWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Зберегти CSV", "drop_orders_export.csv", "CSV Files (*.csv)")
         if not path:
             return
-        try:
-            with self.db.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM orders ORDER BY id DESC")
-                    rows = cur.fetchall()
-        except Exception as exc:
-            self._show_db_error("експорт у CSV", exc)
+        if not self.all_orders:
             return
-
-        if not rows:
-            return
-        headers = list(rows[0].keys())
+        headers = list(self.all_orders[0].keys())
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f, delimiter=";")
             writer.writerow(headers)
-            for r in rows:
+            for r in self.all_orders:
                 writer.writerow([r[h] for h in headers])
-        QMessageBox.information(self, "Експорт", f"Збережено {len(rows)} записів у:\n{path}")
+        QMessageBox.information(self, "Експорт", f"Збережено {len(self.all_orders)} записів у:\n{path}")
 
-    def load_expenses(self) -> None:
-        with self.db.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM expenses ORDER BY id DESC")
-                rows = cur.fetchall()
-        self.expenses_table.setRowCount(len(rows))
-        for r_idx, row in enumerate(rows):
+    def render_expenses_table(self) -> None:
+        self.expenses_table.setRowCount(len(self.all_expenses))
+        for r_idx, row in enumerate(self.all_expenses):
             amt = float(row["amount"])
             vals = [str(row["id"]), str(row["created_at"]), str(row["category"]), f"{amt:.2f} грн", str(row["description"])]
             for c_idx, val in enumerate(vals):
@@ -1298,7 +1282,7 @@ class DropCrmWindow(QMainWindow):
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            "INSERT INTO expenses (created_at, category, amount, description) VALUES (%s, %s, %s, %s)",
+                            f"INSERT INTO {self.db.schema}.expenses (created_at, category, amount, description) VALUES (%s, %s, %s, %s)",
                             (d["created_at"], d["category"], d["amount"], d["description"]),
                         )
                     conn.commit()
@@ -1311,28 +1295,25 @@ class DropCrmWindow(QMainWindow):
         if row < 0:
             return
         exp_id = int(self.expenses_table.item(row, 0).text())
-        try:
-            with self.db.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM expenses WHERE id = %s", (exp_id,))
-                    rec = cur.fetchone()
-            if not rec:
-                return
-            dlg = ExpenseDialog(self, dict(rec))
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                d = dlg.get_data()
+        rec = next((e for e in self.all_expenses if int(e["id"]) == exp_id), None)
+        if not rec:
+            return
+        dlg = ExpenseDialog(self, rec)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            d = dlg.get_data()
+            try:
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            """UPDATE expenses
+                            f"""UPDATE {self.db.schema}.expenses
                                SET created_at=%s, category=%s, amount=%s, description=%s
                                WHERE id=%s""",
                             (d["created_at"], d["category"], d["amount"], d["description"], exp_id),
                         )
                     conn.commit()
                 self.refresh_all()
-        except Exception as exc:
-            self._show_db_error("редагування витрати", exc)
+            except Exception as exc:
+                self._show_db_error("редагування витрати", exc)
 
     def delete_expense(self) -> None:
         row = self.expenses_table.currentRow()
@@ -1343,7 +1324,7 @@ class DropCrmWindow(QMainWindow):
             try:
                 with self.db.connect() as conn:
                     with conn.cursor() as cur:
-                        cur.execute("DELETE FROM expenses WHERE id = %s", (exp_id,))
+                        cur.execute(f"DELETE FROM {self.db.schema}.expenses WHERE id = %s", (exp_id,))
                     conn.commit()
                 self.refresh_all()
             except Exception as exc:
@@ -1352,6 +1333,9 @@ class DropCrmWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
+    icon_path = _resolve_icon_path()
+    if icon_path:
+        app.setWindowIcon(QIcon(str(icon_path)))
     try:
         dsn = get_database_url()
         db = Database(dsn=dsn, schema=SCHEMA)

@@ -168,8 +168,9 @@ class PgClient:
     def __init__(self, dsn: str, schema: str = "drop_crm") -> None:
         self.dsn = normalize_dsn(dsn)
         self.schema = sanitize_schema(schema)
+        self._schema_initialized = False
 
-    def _connect_raw(self):
+    def _open_conn(self):
         parsed = urlparse(self.dsn)
         if not parsed.hostname:
             raise ValueError("Некоректний DATABASE_URL: відсутній хост")
@@ -195,12 +196,13 @@ class PgClient:
             timeout=15,
         )
 
-    def connect(self):
-        conn = self._connect_raw()
+    def ensure_schema(self) -> None:
+        if self._schema_initialized:
+            return
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema};")
-            cur.execute(f"SET search_path TO {self.schema}, public;")
             cur.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {self.schema}.products (
@@ -241,12 +243,14 @@ class PgClient:
                 """
             )
             conn.commit()
+            self._schema_initialized = True
         finally:
             cur.close()
-        return conn
+            conn.close()
 
     def fetch_all(self) -> tuple[list[dict], list[dict], list[dict]]:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(f"SELECT * FROM {self.schema}.orders ORDER BY id DESC")
@@ -261,7 +265,8 @@ class PgClient:
         return orders, products, expenses
 
     def insert_order(self, d: dict) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(
@@ -296,7 +301,8 @@ class PgClient:
             conn.close()
 
     def update_order(self, order_id: int, d: dict) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(
@@ -331,7 +337,8 @@ class PgClient:
             conn.close()
 
     def delete_order(self, order_id: int) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(f"DELETE FROM {self.schema}.orders WHERE id = %s", (order_id,))
@@ -341,7 +348,8 @@ class PgClient:
             conn.close()
 
     def insert_product(self, d: dict) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(
@@ -354,7 +362,8 @@ class PgClient:
             conn.close()
 
     def update_product(self, prod_id: int, d: dict) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(
@@ -367,7 +376,8 @@ class PgClient:
             conn.close()
 
     def delete_product(self, prod_id: int) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(f"DELETE FROM {self.schema}.products WHERE id = %s", (prod_id,))
@@ -377,7 +387,8 @@ class PgClient:
             conn.close()
 
     def insert_expense(self, d: dict) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(
@@ -395,7 +406,8 @@ class PgClient:
             conn.close()
 
     def update_expense(self, exp_id: int, d: dict) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(
@@ -408,7 +420,8 @@ class PgClient:
             conn.close()
 
     def delete_expense(self, exp_id: int) -> None:
-        conn = self.connect()
+        self.ensure_schema()
+        conn = self._open_conn()
         cur = conn.cursor()
         try:
             cur.execute(f"DELETE FROM {self.schema}.expenses WHERE id = %s", (exp_id,))

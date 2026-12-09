@@ -12,7 +12,8 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
-CONFIG_FILE = BASE_DIR / "aiven_config.json"
+CONFIG_FILE = BASE_DIR / "db_config.json"
+LEGACY_CONFIG_FILE = BASE_DIR / "aiven_config.json"
 
 ORDER_STATUSES = [
     "Нове (очікує ТТН/аванс)",
@@ -39,7 +40,7 @@ PERIOD_MODES = [
 
 
 def normalize_dsn(raw_url: str) -> str:
-    url = raw_url.strip()
+    url = (raw_url or "").strip()
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://") :]
     return url
@@ -53,27 +54,35 @@ def sanitize_schema(raw_schema: str) -> str:
 def _load_saved_config() -> tuple[str, str]:
     default_dsn = os.getenv("DATABASE_URL", "")
     default_schema = os.getenv("PG_SCHEMA", "drop_crm")
-    if CONFIG_FILE.is_file():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            return (
-                str(data.get("dsn") or default_dsn).strip(),
-                sanitize_schema(str(data.get("schema") or default_schema)),
-            )
-        except Exception:
-            pass
-    return default_dsn.strip(), sanitize_schema(default_schema)
+    for cfg_path in (CONFIG_FILE, LEGACY_CONFIG_FILE):
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                return (
+                    normalize_dsn(str(data.get("dsn") or default_dsn)),
+                    sanitize_schema(str(data.get("schema") or default_schema)),
+                )
+            except Exception:
+                pass
+    return normalize_dsn(default_dsn), sanitize_schema(default_schema)
 
 
 def _save_config(dsn: str, schema: str) -> None:
     CONFIG_FILE.write_text(
         json.dumps(
-            {"dsn": dsn.strip(), "schema": sanitize_schema(schema)},
+            {"dsn": normalize_dsn(dsn), "schema": sanitize_schema(schema)},
             ensure_ascii=False,
             indent=2,
         ),
         encoding="utf-8",
     )
+
+
+def format_db_error(exc: Exception) -> str:
+    raw = str(exc)
+    if "42501" in raw or "permission denied" in raw.lower():
+        return f"Недостатньо прав у ролі БД (42501). Перевірте роль/власника бази та права на схему. Деталі: {raw}"
+    return f"Помилка БД: {raw}"
 
 
 def calc_olx_fee(sell_price: float, delivery_type: str) -> float:
@@ -177,21 +186,28 @@ class PgClient:
 
         query = parse_qs(parsed.query)
         ssl_mode = (query.get("sslmode", [""])[0] or "").lower()
-        use_ssl = ssl_mode in ("require", "verify-ca", "verify-full", "prefer", "allow") or (
-            "aivencloud.com" in parsed.hostname
-        )
+        host_l = parsed.hostname.lower()
+        if ssl_mode == "disable":
+            use_ssl = False
+        elif ssl_mode in ("require", "verify-ca", "verify-full", "prefer", "allow"):
+            use_ssl = True
+        else:
+            use_ssl = ("aivencloud.com" in host_l) or ("neon.tech" in host_l)
+
         ssl_ctx = None
         if use_ssl:
             ssl_ctx = ssl.create_default_context()
             ssl_ctx.check_hostname = False
             ssl_ctx.verify_mode = ssl.CERT_NONE
 
+        db_name = (parsed.path or "/postgres").lstrip("/") or "postgres"
+
         return pg8000.dbapi.connect(
             user=unquote(parsed.username or ""),
             password=unquote(parsed.password or ""),
             host=parsed.hostname,
             port=parsed.port or 5432,
-            database=(parsed.path or "/defaultdb").lstrip("/") or "defaultdb",
+            database=db_name,
             ssl_context=ssl_ctx,
             timeout=15,
         )
@@ -450,7 +466,7 @@ def _kpi_box(title: str, value_ctrl: ft.Text) -> ft.Container:
 
 
 def main(page: ft.Page) -> None:
-    page.title = "Drop CRM (OLX + Aiven)"
+    page.title = "Drop CRM (OLX + PostgreSQL)"
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 12
     page.scroll = ft.ScrollMode.AUTO
@@ -479,7 +495,7 @@ def main(page: ft.Page) -> None:
     search_query = ""
 
     status_banner = ft.Text(
-        "БД: не налаштовано (перейдіть у вкладку Aiven)",
+        "БД: не налаштовано (перейдіть у вкладку БД)",
         size=11,
         color=ft.Colors.GREY_400,
     )
@@ -733,7 +749,7 @@ def main(page: ft.Page) -> None:
 
         def save_ord(_):
             if not client:
-                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях", is_error=True)
+                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях БД", is_error=True)
                 return
             name_val = (tf_name.value or "").strip()
             if not name_val:
@@ -777,7 +793,7 @@ def main(page: ft.Page) -> None:
                 refresh_data()
                 notify("Замовлення збережено")
             except Exception as ex:
-                notify(f"Помилка: {ex}", is_error=True)
+                notify(format_db_error(ex), is_error=True)
 
         recompute_preview()
         dlg = ft.AlertDialog(
@@ -817,9 +833,12 @@ def main(page: ft.Page) -> None:
         def do_del(_):
             close_dialog(dlg)
             if client:
-                client.delete_order(order_id)
-                refresh_data()
-                notify(f"Замовлення #{order_id} видалено")
+                try:
+                    client.delete_order(order_id)
+                    refresh_data()
+                    notify(f"Замовлення #{order_id} видалено")
+                except Exception as ex:
+                    notify(format_db_error(ex), is_error=True)
 
         dlg = ft.AlertDialog(
             title=ft.Text("Підтвердження"),
@@ -848,7 +867,7 @@ def main(page: ft.Page) -> None:
 
         def save_p(_):
             if not client:
-                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях", is_error=True)
+                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях БД", is_error=True)
                 return
             name_val = (tf_name.value or "").strip()
             if not name_val:
@@ -870,7 +889,7 @@ def main(page: ft.Page) -> None:
                 refresh_data()
                 notify("Товар збережено")
             except Exception as ex:
-                notify(f"Помилка: {ex}", is_error=True)
+                notify(format_db_error(ex), is_error=True)
 
         dlg = ft.AlertDialog(
             title=ft.Text("Редагування товару" if existing else "Новий товар у каталозі"),
@@ -886,9 +905,12 @@ def main(page: ft.Page) -> None:
         def do_del(_):
             close_dialog(dlg)
             if client:
-                client.delete_product(prod_id)
-                refresh_data()
-                notify("Товар видалено")
+                try:
+                    client.delete_product(prod_id)
+                    refresh_data()
+                    notify("Товар видалено")
+                except Exception as ex:
+                    notify(format_db_error(ex), is_error=True)
 
         dlg = ft.AlertDialog(
             title=ft.Text("Підтвердження"),
@@ -921,7 +943,7 @@ def main(page: ft.Page) -> None:
 
         def save_e(_):
             if not client:
-                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях", is_error=True)
+                notify("Спочатку вкажіть DATABASE_URL у налаштуваннях БД", is_error=True)
                 return
             dt_val = (tf_dt.value or "").strip()
             if parse_record_date(dt_val) is None:
@@ -950,7 +972,7 @@ def main(page: ft.Page) -> None:
                 refresh_data()
                 notify("Витрату збережено")
             except Exception as ex:
-                notify(f"Помилка: {ex}", is_error=True)
+                notify(format_db_error(ex), is_error=True)
 
         dlg = ft.AlertDialog(
             title=ft.Text("Редагування витрати" if existing else "Нова витрата / коригування"),
@@ -966,9 +988,12 @@ def main(page: ft.Page) -> None:
         def do_del(_):
             close_dialog(dlg)
             if client:
-                client.delete_expense(exp_id)
-                refresh_data()
-                notify("Витрату видалено")
+                try:
+                    client.delete_expense(exp_id)
+                    refresh_data()
+                    notify("Витрату видалено")
+                except Exception as ex:
+                    notify(format_db_error(ex), is_error=True)
 
         dlg = ft.AlertDialog(
             title=ft.Text("Підтвердження"),
@@ -1192,7 +1217,7 @@ def main(page: ft.Page) -> None:
 
         elif current_tab == 3:
             tf_dsn = ft.TextField(
-                label="Aiven DATABASE_URL",
+                label="PostgreSQL DATABASE_URL (Neon / Aiven / інше)",
                 value=saved_dsn,
                 password=True,
                 can_reveal_password=True,
@@ -1201,7 +1226,7 @@ def main(page: ft.Page) -> None:
 
             def save_cfg(_):
                 nonlocal client, saved_dsn, saved_schema
-                saved_dsn = (tf_dsn.value or "").strip()
+                saved_dsn = normalize_dsn(tf_dsn.value or "")
                 saved_schema = sanitize_schema(tf_sch.value or "drop_crm")
                 _save_config(saved_dsn, saved_schema)
                 if saved_dsn:
@@ -1220,7 +1245,7 @@ def main(page: ft.Page) -> None:
         if not client:
             recalc_kpis()
             render_tab()
-            notify("Вкажіть DATABASE_URL на вкладці Aiven", is_error=True)
+            notify("Вкажіть DATABASE_URL на вкладці БД", is_error=True)
             return
         try:
             orders_cache, products_cache, expenses_cache = client.fetch_all()
@@ -1233,7 +1258,7 @@ def main(page: ft.Page) -> None:
         except Exception as ex:
             recalc_kpis()
             render_tab()
-            notify(f"Помилка Aiven: {ex}", is_error=True)
+            notify(format_db_error(ex), is_error=True)
 
     dd_period = ft.Dropdown(
         value=current_period,
@@ -1276,7 +1301,7 @@ def main(page: ft.Page) -> None:
             ft.NavigationBarDestination(icon=ft.Icons.SHOPPING_BAG, label="Замовлення"),
             ft.NavigationBarDestination(icon=ft.Icons.INVENTORY_2, label="Каталог"),
             ft.NavigationBarDestination(icon=ft.Icons.PAYMENTS, label="Витрати"),
-            ft.NavigationBarDestination(icon=ft.Icons.SETTINGS, label="Aiven"),
+            ft.NavigationBarDestination(icon=ft.Icons.STORAGE, label="БД"),
         ],
     )
 

@@ -12,7 +12,20 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
-CONFIG_FILE = BASE_DIR / "db_config.json"
+
+
+def _resolve_config_dir() -> Path:
+    for env_key in ("FLET_APP_STORAGE_DATA", "FLET_APP_STORAGE_TEMP"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            p = Path(val)
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+    return BASE_DIR
+
+
+CONFIG_DIR = _resolve_config_dir()
+CONFIG_FILE = CONFIG_DIR / "db_config.json"
 LEGACY_CONFIG_FILE = BASE_DIR / "aiven_config.json"
 
 ORDER_STATUSES = [

@@ -9,6 +9,9 @@ on:
         default: "dev"
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   build-linux:
     runs-on: ubuntu-22.04
@@ -62,8 +65,15 @@ jobs:
           fi
 
       - name: Package release archive
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          tar -czf "drop-crm-linux-${{ inputs.tag || 'dev' }}.tar.gz" -C dist drop-crm-linux
+          VER="${TAG_INPUT:-dev}"
+          if [[ ! "$VER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Некоректна мітка версії: допустимі лише літери, цифри, '.', '_' та '-'." >&2
+            exit 1
+          fi
+          tar -czf "drop-crm-linux-${VER}.tar.gz" -C dist drop-crm-linux
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4

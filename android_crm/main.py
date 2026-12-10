@@ -95,6 +95,12 @@ def format_db_error(exc: Exception) -> str:
     raw = str(exc)
     if "42501" in raw or "permission denied" in raw.lower():
         return f"Недостатньо прав у ролі БД (42501). Перевірте роль/власника бази та права на схему. Деталі: {raw}"
+    if "CERTIFICATE_VERIFY_FAILED" in raw or "certificate verify failed" in raw.lower():
+        return (
+            "Не вдалося перевірити TLS-сертифікат сервера БД. Для БД зі власним центром сертифікації "
+            "додайте sslrootcert=<шлях до .pem> у DATABASE_URL; лише для тестів перевірку можна "
+            f"вимкнути змінною PG_SSL_VERIFY=false. Деталі: {raw}"
+        )
     return f"Помилка БД: {raw}"
 
 
@@ -186,6 +192,39 @@ def _to_int(val, default: int = 1) -> int:
         return default
 
 
+def _build_ssl_context(query: dict[str, list[str]]) -> ssl.SSLContext:
+    """TLS-контекст для підключення до БД з перевіркою сертифіката сервера.
+
+    Порядок вибору довірених сертифікатів:
+      1. sslrootcert=<шлях> у DATABASE_URL (власний CA, наприклад Aiven);
+      2. пакет certifi (Neon та більшість хмарних БД із публічними сертифікатами);
+      3. системне сховище Python.
+
+    Перевірку можна свідомо вимкнути змінною середовища PG_SSL_VERIFY=false.
+    """
+    if os.getenv("PG_SSL_VERIFY", "true").strip().lower() in ("0", "false", "no", "off"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    root_cert = (query.get("sslrootcert", [""])[0] or "").strip()
+    if root_cert:
+        cert_path = Path(root_cert).expanduser()
+        if not cert_path.is_absolute():
+            cert_path = BASE_DIR / cert_path
+        if not cert_path.is_file():
+            raise ValueError(f"Файл сертифіката sslrootcert не знайдено: {cert_path}")
+        return ssl.create_default_context(cafile=str(cert_path))
+
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
 class PgClient:
     def __init__(self, dsn: str, schema: str = "drop_crm") -> None:
         self.dsn = normalize_dsn(dsn)
@@ -207,11 +246,7 @@ class PgClient:
         else:
             use_ssl = ("aivencloud.com" in host_l) or ("neon.tech" in host_l)
 
-        ssl_ctx = None
-        if use_ssl:
-            ssl_ctx = ssl.create_default_context()
-            ssl_ctx.check_hostname = False
-            ssl_ctx.verify_mode = ssl.CERT_NONE
+        ssl_ctx = _build_ssl_context(query) if use_ssl else None
 
         db_name = (parsed.path or "/postgres").lstrip("/") or "postgres"
 

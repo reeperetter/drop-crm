@@ -7,4 +7,5 @@ dependencies = [
     "flet==1.0.4",
     "pg8000>=1.31.0",
     "python-dotenv>=1.0.0",
+    "certifi>=2024.2.2",
 ]

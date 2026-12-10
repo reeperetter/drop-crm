@@ -1,6 +1,4 @@
 import csv
-import os
-import re
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -8,11 +6,12 @@ from pathlib import Path
 import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
-from PySide6.QtCore import QDate
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -33,6 +32,15 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+)
+
+from desktop_crm.config import (
+    DEFAULT_SCHEMA,
+    config_path,
+    is_valid_schema,
+    load_settings,
+    normalize_dsn,
+    save_settings,
 )
 
 
@@ -65,9 +73,6 @@ def _resolve_icon_path() -> Path | None:
     return None
 
 
-RAW_SCHEMA = os.getenv("PG_SCHEMA", "drop_crm").strip()
-SCHEMA = RAW_SCHEMA if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", RAW_SCHEMA) else "drop_crm"
-
 ORDER_STATUSES = [
     "Нове (очікує ТТН/аванс)",
     "Передано дропу",
@@ -92,19 +97,8 @@ PERIOD_MODES = [
 ]
 
 
-def get_database_url() -> str:
-    url = os.getenv("DATABASE_URL", "").strip()
-    if not url:
-        raise RuntimeError(
-            f"Не знайдено DATABASE_URL. Створіть файл {RUNTIME_DIR / '.env'} і вкажіть рядок підключення до Aiven PostgreSQL."
-        )
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://") :]
-    return url
-
-
 class Database:
-    def __init__(self, dsn: str, schema: str = "drop_crm") -> None:
+    def __init__(self, dsn: str, schema: str = DEFAULT_SCHEMA) -> None:
         self.dsn = dsn
         self.schema = schema
         self._init_db()
@@ -541,6 +535,82 @@ class ExpenseDialog(QDialog):
         }
 
 
+class SettingsDialog(QDialog):
+    """Налаштування підключення до PostgreSQL (аналог вкладки «БД» в Android-версії)."""
+
+    def __init__(self, parent=None, dsn: str = "", schema: str = DEFAULT_SCHEMA) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Налаштування бази даних")
+        self.setMinimumWidth(580)
+        self.database: Database | None = None
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.dsn_edit = QLineEdit(dsn)
+        self.dsn_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.dsn_edit.setPlaceholderText("postgresql://user:password@host:port/dbname?sslmode=require")
+        form.addRow("DATABASE_URL (Aiven / Neon / інше):", self.dsn_edit)
+
+        self.show_chk = QCheckBox("Показати рядок підключення")
+        self.show_chk.toggled.connect(
+            lambda on: self.dsn_edit.setEchoMode(QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password)
+        )
+        form.addRow("", self.show_chk)
+
+        self.schema_edit = QLineEdit(schema)
+        form.addRow("Схема PostgreSQL:", self.schema_edit)
+        layout.addLayout(form)
+
+        hint = QLabel(
+            "Налаштування зберігаються лише на цьому комп'ютері:\n"
+            f"{config_path()}\n"
+            "Вони мають пріоритет над файлом .env."
+        )
+        hint.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Зберегти та підключити")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Скасувати")
+        buttons.accepted.connect(self.validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def validate_and_accept(self) -> None:
+        dsn = normalize_dsn(self.dsn_edit.text())
+        schema = self.schema_edit.text().strip() or DEFAULT_SCHEMA
+        if not dsn:
+            QMessageBox.warning(self, "Помилка", "Вкажіть DATABASE_URL.")
+            return
+        if not is_valid_schema(schema):
+            QMessageBox.warning(
+                self, "Помилка", "Назва схеми може містити лише латинські літери, цифри та «_» і не може починатися з цифри."
+            )
+            return
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            db = Database(dsn=dsn, schema=schema)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Не вдалося підключитися до бази даних", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+
+        try:
+            save_settings(dsn, schema)
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                "Налаштування не збережено",
+                f"Підключення працює, але зберегти налаштування не вдалося:\n{exc}\n\nУ цьому сеансі вони діятимуть.",
+            )
+        self.database = db
+        self.accept()
+
+
 class DropCrmWindow(QMainWindow):
     def __init__(self, db: Database) -> None:
         super().__init__()
@@ -549,7 +619,7 @@ class DropCrmWindow(QMainWindow):
         self.all_expenses: list[dict] = []
         self.all_products: list[dict] = []
 
-        self.setWindowTitle(f"Drop CRM  |  Aiven ({self.db.schema})")
+        self._update_title()
         self.resize(1200, 740)
         self.setMinimumSize(980, 620)
 
@@ -563,6 +633,16 @@ class DropCrmWindow(QMainWindow):
 
         self._build_ui()
         self.refresh_all()
+
+    def _update_title(self) -> None:
+        self.setWindowTitle(f"Drop CRM  |  PostgreSQL ({self.db.schema})")
+
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(self, dsn=self.db.dsn, schema=self.db.schema)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.database is not None:
+            self.db = dlg.database
+            self._update_title()
+            self.refresh_all()
 
     def _apply_dark_theme(self) -> None:
         self.setStyleSheet(
@@ -704,6 +784,10 @@ class DropCrmWindow(QMainWindow):
         period_bar.addSpacing(12)
         period_bar.addWidget(self.period_hint_lbl)
         period_bar.addStretch()
+
+        self.settings_btn = QPushButton("⚙ Налаштування БД")
+        self.settings_btn.clicked.connect(self.open_settings)
+        period_bar.addWidget(self.settings_btn)
 
         root.addWidget(period_frame)
 
@@ -1336,12 +1420,24 @@ def main() -> int:
     icon_path = _resolve_icon_path()
     if icon_path:
         app.setWindowIcon(QIcon(str(icon_path)))
-    try:
-        dsn = get_database_url()
-        db = Database(dsn=dsn, schema=SCHEMA)
-    except Exception as exc:
-        QMessageBox.critical(None, "Помилка підключення до Aiven", str(exc))
-        return 1
+
+    settings = load_settings()
+    db: Database | None = None
+    if settings.dsn:
+        try:
+            db = Database(dsn=settings.dsn, schema=settings.schema)
+        except Exception as exc:
+            QMessageBox.critical(
+                None,
+                "Помилка підключення до бази даних",
+                f"{exc}\n\nПеревірте налаштування підключення у наступному вікні.",
+            )
+
+    if db is None:
+        dlg = SettingsDialog(None, dsn=settings.dsn, schema=settings.schema)
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.database is None:
+            return 1
+        db = dlg.database
 
     window = DropCrmWindow(db)
     window.show()

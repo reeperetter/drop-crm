@@ -36,11 +36,15 @@ from PySide6.QtWidgets import (
 
 from desktop_crm.config import (
     DEFAULT_SCHEMA,
+    DEFAULT_TARIFFS,
+    Tariffs,
     config_path,
     is_valid_schema,
     load_settings,
+    load_tariffs,
     normalize_dsn,
     save_settings,
+    save_tariffs,
 )
 
 
@@ -169,9 +173,10 @@ class Database:
         return products, orders, expenses
 
 
-def calc_olx_fee(sell_price: float, delivery_type: str) -> float:
+def calc_olx_fee(sell_price: float, delivery_type: str, tariffs: Tariffs | None = None) -> float:
+    t = tariffs or DEFAULT_TARIFFS
     if delivery_type == "OLX Доставка" and sell_price > 0:
-        return round(sell_price * 0.02 + 20.0, 2)
+        return round(sell_price * (t.olx_fee_percent / 100.0) + t.olx_fee_fixed, 2)
     return 0.0
 
 
@@ -205,8 +210,9 @@ def parse_record_date(created_at: str) -> date | None:
 
 
 class ProductDialog(QDialog):
-    def __init__(self, parent=None, data: dict | None = None) -> None:
+    def __init__(self, parent=None, data: dict | None = None, tariffs: Tariffs | None = None) -> None:
         super().__init__(parent)
+        self.tariffs = tariffs or DEFAULT_TARIFFS
         self.setWindowTitle("Товар у каталозі")
         self.setMinimumWidth(420)
 
@@ -257,7 +263,7 @@ class ProductDialog(QDialog):
     def _update_preview(self) -> None:
         sell = self.sell_spin.value()
         drop = self.drop_spin.value()
-        fee = calc_olx_fee(sell, "OLX Доставка")
+        fee = calc_olx_fee(sell, "OLX Доставка", self.tariffs)
         net = round(sell - drop - fee, 2)
         self.margin_preview.setText(f"Чиста маржа з OLX Доставкою (~{fee:.0f} грн комісія): {net:.2f} грн")
 
@@ -278,8 +284,15 @@ class ProductDialog(QDialog):
 
 
 class OrderDialog(QDialog):
-    def __init__(self, parent=None, products: list[dict] | None = None, data: dict | None = None) -> None:
+    def __init__(
+        self,
+        parent=None,
+        products: list[dict] | None = None,
+        data: dict | None = None,
+        tariffs: Tariffs | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.tariffs = tariffs or DEFAULT_TARIFFS
         self.setWindowTitle("Картка замовлення")
         self.setMinimumWidth(500)
         self.products = products or []
@@ -406,9 +419,9 @@ class OrderDialog(QDialog):
     def _on_delivery_or_price_changed(self) -> None:
         d_type = self.delivery_combo.currentText()
         total_sell = self.sell_spin.value() * int(self.qty_spin.value())
-        self.fee_spin.setValue(calc_olx_fee(total_sell, d_type))
+        self.fee_spin.setValue(calc_olx_fee(total_sell, d_type, self.tariffs))
         if d_type == "Післяплата (аванс 150 грн)" and self.prepay_spin.value() == 0:
-            self.prepay_spin.setValue(150.0)
+            self.prepay_spin.setValue(self.tariffs.prepayment)
         elif d_type == "OLX Доставка":
             self.prepay_spin.setValue(0.0)
         self._recalc_profit()
@@ -536,15 +549,31 @@ class ExpenseDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Налаштування підключення до PostgreSQL (аналог вкладки «БД» в Android-версії)."""
+    """Налаштування: підключення до PostgreSQL (як вкладка «БД» в Android) і тарифи."""
 
-    def __init__(self, parent=None, dsn: str = "", schema: str = DEFAULT_SCHEMA) -> None:
+    def __init__(
+        self,
+        parent=None,
+        dsn: str = "",
+        schema: str = DEFAULT_SCHEMA,
+        tariffs: Tariffs | None = None,
+        require_connect: bool = False,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Налаштування бази даних")
-        self.setMinimumWidth(580)
+        self.setWindowTitle("Налаштування")
+        self.setMinimumWidth(600)
         self.database: Database | None = None
+        self.tariffs: Tariffs = tariffs or DEFAULT_TARIFFS
+        self._initial_conn = (normalize_dsn(dsn), schema.strip() or DEFAULT_SCHEMA)
+        self._require_connect = require_connect
 
         layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+
+        # --- вкладка «База даних»
+        db_tab = QWidget()
+        db_layout = QVBoxLayout(db_tab)
         form = QFormLayout()
 
         self.dsn_edit = QLineEdit(dsn)
@@ -560,7 +589,7 @@ class SettingsDialog(QDialog):
 
         self.schema_edit = QLineEdit(schema)
         form.addRow("Схема PostgreSQL:", self.schema_edit)
-        layout.addLayout(form)
+        db_layout.addLayout(form)
 
         hint = QLabel(
             "Налаштування зберігаються лише на цьому комп'ютері:\n"
@@ -569,14 +598,73 @@ class SettingsDialog(QDialog):
         )
         hint.setStyleSheet("color: #a1a1aa; font-size: 12px;")
         hint.setWordWrap(True)
-        layout.addWidget(hint)
+        db_layout.addWidget(hint)
+        db_layout.addStretch()
+        tabs.addTab(db_tab, "База даних")
+
+        # --- вкладка «Тарифи»
+        t_tab = QWidget()
+        t_layout = QVBoxLayout(t_tab)
+        t_form = QFormLayout()
+
+        self.fee_percent_spin = self._make_spin(0.0, 100.0, 2, " %", self.tariffs.olx_fee_percent)
+        self.fee_fixed_spin = self._make_spin(0.0, 1_000_000.0, 2, " грн", self.tariffs.olx_fee_fixed)
+        self.prepay_spin = self._make_spin(0.0, 1_000_000.0, 2, " грн", self.tariffs.prepayment)
+        self.limit_spin = self._make_spin(0.0, 1_000_000_000.0, 0, " грн", self.tariffs.monthly_limit)
+        self.limit_spin.setSpecialValueText("без ліміту")
+
+        t_form.addRow("Комісія OLX Доставки, % від суми:", self.fee_percent_spin)
+        t_form.addRow("Комісія OLX Доставки, фіксована частина:", self.fee_fixed_spin)
+        t_form.addRow("Аванс за замовчуванням (післяплата):", self.prepay_spin)
+        t_form.addRow("Орієнтир місячного обороту:", self.limit_spin)
+        t_layout.addLayout(t_form)
+
+        reset_btn = QPushButton("Скинути до типових")
+        reset_btn.clicked.connect(self._reset_tariffs)
+        t_layout.addWidget(reset_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        t_hint = QLabel(
+            "Нові значення діють для нових замовлень і для розрахунку маржі в каталозі. "
+            "Вже збережені замовлення не перераховуються.\n"
+            "Назва типу доставки «Післяплата (аванс 150 грн)» не змінюється, щоб не ламати старі записи, "
+            "змінюється лише сума авансу, що підставляється автоматично."
+        )
+        t_hint.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        t_hint.setWordWrap(True)
+        t_layout.addWidget(t_hint)
+        t_layout.addStretch()
+        tabs.addTab(t_tab, "Тарифи")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Зберегти та підключити")
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Зберегти")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Скасувати")
         buttons.accepted.connect(self.validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    @staticmethod
+    def _make_spin(lo: float, hi: float, decimals: int, suffix: str, value: float) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(lo, hi)
+        spin.setDecimals(decimals)
+        spin.setSuffix(suffix)
+        spin.setValue(value)
+        return spin
+
+    def _reset_tariffs(self) -> None:
+        d = DEFAULT_TARIFFS
+        self.fee_percent_spin.setValue(d.olx_fee_percent)
+        self.fee_fixed_spin.setValue(d.olx_fee_fixed)
+        self.prepay_spin.setValue(d.prepayment)
+        self.limit_spin.setValue(d.monthly_limit)
+
+    def _read_tariffs(self) -> Tariffs:
+        return Tariffs(
+            olx_fee_percent=self.fee_percent_spin.value(),
+            olx_fee_fixed=self.fee_fixed_spin.value(),
+            prepayment=self.prepay_spin.value(),
+            monthly_limit=self.limit_spin.value(),
+        )
 
     def validate_and_accept(self) -> None:
         dsn = normalize_dsn(self.dsn_edit.text())
@@ -590,31 +678,41 @@ class SettingsDialog(QDialog):
             )
             return
 
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            db = Database(dsn=dsn, schema=schema)
-        except Exception as exc:
+        # Підключення перевіряємо лише якщо воно змінилось (або це перший запуск):
+        # зміна тарифів не повинна залежати від доступності БД.
+        connection_changed = self._require_connect or (dsn, schema) != self._initial_conn
+        db: Database | None = None
+        if connection_changed:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                db = Database(dsn=dsn, schema=schema)
+            except Exception as exc:
+                QApplication.restoreOverrideCursor()
+                QMessageBox.critical(self, "Не вдалося підключитися до бази даних", str(exc))
+                return
             QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, "Не вдалося підключитися до бази даних", str(exc))
-            return
-        QApplication.restoreOverrideCursor()
 
+        tariffs = self._read_tariffs()
         try:
-            save_settings(dsn, schema)
+            if connection_changed:
+                save_settings(dsn, schema)
+            save_tariffs(tariffs)
         except OSError as exc:
             QMessageBox.warning(
                 self,
                 "Налаштування не збережено",
-                f"Підключення працює, але зберегти налаштування не вдалося:\n{exc}\n\nУ цьому сеансі вони діятимуть.",
+                f"Зберегти налаштування на диск не вдалося:\n{exc}\n\nУ цьому сеансі вони діятимуть.",
             )
+        self.tariffs = tariffs
         self.database = db
         self.accept()
 
 
 class DropCrmWindow(QMainWindow):
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, tariffs: Tariffs | None = None) -> None:
         super().__init__()
         self.db = db
+        self.tariffs = tariffs or load_tariffs()
         self.all_orders: list[dict] = []
         self.all_expenses: list[dict] = []
         self.all_products: list[dict] = []
@@ -634,12 +732,23 @@ class DropCrmWindow(QMainWindow):
         self._build_ui()
         self.refresh_all()
 
+    def _turnover_title(self) -> str:
+        limit = self.tariffs.monthly_limit
+        if limit <= 0:
+            return "Оборот за період"
+        return f"Оборот за період (ліміт ~{limit / 1000:g}к/міс)"
+
     def _update_title(self) -> None:
         self.setWindowTitle(f"Drop CRM  |  PostgreSQL ({self.db.schema})")
 
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self, dsn=self.db.dsn, schema=self.db.schema)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.database is not None:
+        dlg = SettingsDialog(self, dsn=self.db.dsn, schema=self.db.schema, tariffs=self.tariffs)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.tariffs = dlg.tariffs
+        self.kpi_turnover_title.setText(self._turnover_title())
+        self.render_products_table()
+        if dlg.database is not None:
             self.db = dlg.database
             self._update_title()
             self.refresh_all()
@@ -728,6 +837,7 @@ class DropCrmWindow(QMainWindow):
         v = QVBoxLayout(card)
         v.setContentsMargins(14, 10, 14, 10)
         lbl_title = QLabel(title)
+        lbl_title.setObjectName("KpiTitle")
         lbl_title.setStyleSheet("color: #a1a1aa; font-size: 12px;")
         lbl_val = QLabel("0.00 грн")
         lbl_val.setStyleSheet(f"color: {accent}; font-size: 20px; font-weight: bold;")
@@ -795,7 +905,8 @@ class DropCrmWindow(QMainWindow):
         c1, self.kpi_net_profit = self._make_kpi_card("Чистий прибуток (за період)", "#4ade80")
         c2, self.kpi_frozen = self._make_kpi_card("Очікується від dropt.in.ua", "#facc15")
         c3, self.kpi_in_transit = self._make_kpi_card("Маржа в дорозі / роботі", "#38bdf8")
-        c4, self.kpi_turnover = self._make_kpi_card("Оборот за період (ліміт ~35к/міс)", "#c084fc")
+        c4, self.kpi_turnover = self._make_kpi_card(self._turnover_title(), "#c084fc")
+        self.kpi_turnover_title = c4.findChild(QLabel, "KpiTitle")
         c5, self.kpi_buyout_rate = self._make_kpi_card("Відсоток викупу", "#f4f4f5")
 
         for c in (c1, c2, c3, c4, c5):
@@ -1066,7 +1177,7 @@ class DropCrmWindow(QMainWindow):
         for r_idx, row in enumerate(self.all_products):
             sell_p = float(row["sell_price"])
             drop_p = float(row["drop_price"])
-            fee = calc_olx_fee(sell_p, "OLX Доставка")
+            fee = calc_olx_fee(sell_p, "OLX Доставка", self.tariffs)
             margin = round(sell_p - drop_p - fee, 2)
             vals = [
                 str(row["id"]),
@@ -1084,7 +1195,7 @@ class DropCrmWindow(QMainWindow):
                 self.products_table.setItem(r_idx, c_idx, item)
 
     def add_product(self) -> None:
-        dlg = ProductDialog(self)
+        dlg = ProductDialog(self, tariffs=self.tariffs)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
             try:
@@ -1107,7 +1218,7 @@ class DropCrmWindow(QMainWindow):
         rec = next((p for p in self.all_products if int(p["id"]) == prod_id), None)
         if not rec:
             return
-        dlg = ProductDialog(self, rec)
+        dlg = ProductDialog(self, rec, tariffs=self.tariffs)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
             try:
@@ -1207,7 +1318,7 @@ class DropCrmWindow(QMainWindow):
 
     def add_order(self) -> None:
         prods = sorted(self.all_products, key=lambda p: str(p.get("name", "")))
-        dlg = OrderDialog(self, prods)
+        dlg = OrderDialog(self, prods, tariffs=self.tariffs)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1254,7 +1365,7 @@ class DropCrmWindow(QMainWindow):
         if not rec:
             return
         prods = sorted(self.all_products, key=lambda p: str(p.get("name", "")))
-        dlg = OrderDialog(self, prods, rec)
+        dlg = OrderDialog(self, prods, rec, tariffs=self.tariffs)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             d = dlg.get_data()
             try:
@@ -1433,13 +1544,17 @@ def main() -> int:
                 f"{exc}\n\nПеревірте налаштування підключення у наступному вікні.",
             )
 
+    tariffs: Tariffs | None = None
     if db is None:
-        dlg = SettingsDialog(None, dsn=settings.dsn, schema=settings.schema)
+        dlg = SettingsDialog(
+            None, dsn=settings.dsn, schema=settings.schema, tariffs=load_tariffs(), require_connect=True
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.database is None:
             return 1
         db = dlg.database
+        tariffs = dlg.tariffs
 
-    window = DropCrmWindow(db)
+    window = DropCrmWindow(db, tariffs)
     window.show()
     return app.exec()
 

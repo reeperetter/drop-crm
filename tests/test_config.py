@@ -98,3 +98,68 @@ def test_default_dir_is_outside_repo(monkeypatch):
     monkeypatch.delenv("DROP_CRM_CONFIG_DIR", raising=False)
     assert "drop" in str(config.config_dir()).lower()
     assert os.path.isabs(str(config.config_dir()))
+
+
+# ---------- тарифи ----------
+
+
+def test_tariffs_default_when_nothing_saved(cfg_dir):
+    assert config.load_tariffs() == config.Tariffs(2.0, 20.0, 150.0, 35000.0)
+
+
+def test_tariffs_roundtrip(cfg_dir):
+    t = config.Tariffs(olx_fee_percent=3.5, olx_fee_fixed=15.0, prepayment=200.0, monthly_limit=0.0)
+    config.save_tariffs(t)
+    assert config.load_tariffs() == t
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [-1, float("nan"), float("inf"), "2", None, True, [], {}, 10**12],
+)
+def test_invalid_tariff_value_falls_back_to_default_per_field(cfg_dir, bad):
+    raw = {"olx_fee_percent": bad, "olx_fee_fixed": 33.0, "prepayment": bad, "monthly_limit": 1000}
+    (cfg_dir / config.CONFIG_FILENAME).write_text(json.dumps({"tariffs": raw}, allow_nan=True), encoding="utf-8")
+    t = config.load_tariffs()
+    assert t.olx_fee_percent == config.DEFAULT_TARIFFS.olx_fee_percent
+    assert t.prepayment == config.DEFAULT_TARIFFS.prepayment
+    assert (t.olx_fee_fixed, t.monthly_limit) == (33.0, 1000.0)
+
+
+def test_percent_over_100_is_rejected(cfg_dir):
+    (cfg_dir / config.CONFIG_FILENAME).write_text(json.dumps({"tariffs": {"olx_fee_percent": 150}}), encoding="utf-8")
+    assert config.load_tariffs().olx_fee_percent == config.DEFAULT_TARIFFS.olx_fee_percent
+
+
+def test_tariffs_section_not_a_dict(cfg_dir):
+    (cfg_dir / config.CONFIG_FILENAME).write_text(json.dumps({"tariffs": "oops"}), encoding="utf-8")
+    assert config.load_tariffs() == config.DEFAULT_TARIFFS
+
+
+def test_save_settings_keeps_tariffs(cfg_dir):
+    config.save_tariffs(config.Tariffs(4.0, 10.0, 100.0, 5000.0))
+    config.save_settings("postgresql://u:p@h/d", "s")
+    assert config.load_tariffs() == config.Tariffs(4.0, 10.0, 100.0, 5000.0)
+    assert config.load_settings() == config.DbSettings("postgresql://u:p@h/d", "s")
+
+
+def test_save_tariffs_keeps_connection_and_unknown_keys(cfg_dir):
+    path = cfg_dir / config.CONFIG_FILENAME
+    path.write_text(json.dumps({"dsn": "postgresql://u:p@h/d", "schema": "s", "future_key": 42}), encoding="utf-8")
+    config.save_tariffs(config.Tariffs(1.0, 2.0, 3.0, 4.0))
+    saved = json.loads(path.read_text("utf-8"))
+    assert saved["dsn"] == "postgresql://u:p@h/d" and saved["schema"] == "s" and saved["future_key"] == 42
+    assert config.load_settings() == config.DbSettings("postgresql://u:p@h/d", "s")
+
+
+def test_save_tariffs_sanitizes_garbage(cfg_dir):
+    config.save_tariffs(config.Tariffs(-5.0, float("nan"), 120.0, 1.0))
+    t = config.load_tariffs()
+    assert (t.olx_fee_percent, t.olx_fee_fixed) == (2.0, 20.0)
+    assert (t.prepayment, t.monthly_limit) == (120.0, 1.0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-права доступу")
+def test_file_stays_private_after_save_tariffs(cfg_dir):
+    path = config.save_tariffs(config.Tariffs())
+    assert (path.stat().st_mode & 0o777) == 0o600

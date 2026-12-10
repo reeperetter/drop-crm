@@ -57,10 +57,10 @@ uv run --project desktop_crm python -m desktop_crm
 
 ## Розробка
 
+Тести запускаються локально:
+
 ```bash
 pip install ruff pytest
 ruff check .
 pytest -q
 ```
-
-Те саме виконує воркфлоу **CI** на кожен push у `main` та кожен pull request.

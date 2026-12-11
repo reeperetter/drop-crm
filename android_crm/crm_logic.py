@@ -167,3 +167,30 @@ def in_period(
 ) -> bool:
     start, end, _ = period_bounds(mode, custom_from, custom_to, today)
     return in_bounds(created_at, start, end)
+
+
+# ---------------------------------------------------------------- пошук
+
+_PHONE_LIKE = re.compile(r"[\d\s+\-().]+")
+
+
+def matches_query(query: str | None, *fields: object) -> bool:
+    """Пошук без урахування регістру.
+
+    - Кілька слів: кожне має зустрітися в будь-якому з полів («чорний iphone» знайде «iPhone 13, чорний»).
+    - Запит з 3+ цифр без літер (телефон, ТТН) шукається ще й без пробілів та розділювачів:
+      «050 123 45 67» знайде «+38 (050) 123-45-67», а «20450012» знайде ТТН «2045 0012 3456 7890».
+      Цифри порівнюються в межах одного поля, щоб сусідні поля не склеювались у хибний збіг.
+    """
+    q = (query or "").strip().lower()
+    if not q:
+        return True
+    texts = [str(f).lower() for f in fields if f is not None]
+    hay = " ".join(texts)
+
+    if _PHONE_LIKE.fullmatch(q):
+        q_digits = re.sub(r"\D", "", q)
+        if len(q_digits) >= 3:
+            return q in hay or any(q_digits in re.sub(r"\D", "", t) for t in texts)
+
+    return all(word in hay for word in q.split())

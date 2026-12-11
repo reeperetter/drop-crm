@@ -40,6 +40,7 @@ from desktop_crm.crm_logic import (
     PERIOD_MODES,
     calc_order_profit,
     in_bounds,
+    matches_query,
     parse_record_date,
     period_bounds,
 )
@@ -915,26 +916,44 @@ class DropCrmWindow(QMainWindow):
         btn_export = QPushButton("Експорт CSV")
         btn_export.clicked.connect(self.export_orders_csv)
 
-        self.status_filter = QComboBox()
-        self.status_filter.addItem("Усі статуси")
-        self.status_filter.addItems(ORDER_STATUSES)
-        self.status_filter.currentTextChanged.connect(self.render_orders_table)
-
-        self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Пошук: ТТН, артикул, товар, клієнт...")
-        self.search_edit.setMaximumWidth(250)
-        self.search_edit.textChanged.connect(self.render_orders_table)
-
         bar.addWidget(btn_new)
         bar.addWidget(btn_edit)
         bar.addWidget(btn_copy_drop)
         bar.addWidget(btn_del)
         bar.addWidget(btn_refresh)
         bar.addStretch()
-        bar.addWidget(self.status_filter)
-        bar.addWidget(self.search_edit)
         bar.addWidget(btn_export)
         layout.addLayout(bar)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Пошук: ТТН, телефон, артикул, товар, клієнт, № дроп, примітка...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(320)
+        self.search_edit.textChanged.connect(self.render_orders_table)
+
+        self.status_filter = QComboBox()
+        self.status_filter.addItem("Усі статуси")
+        self.status_filter.addItems(ORDER_STATUSES)
+        self.status_filter.currentTextChanged.connect(self.render_orders_table)
+
+        self.delivery_filter = QComboBox()
+        self.delivery_filter.addItem("Усі типи угод")
+        self.delivery_filter.addItems(DELIVERY_TYPES)
+        self.delivery_filter.currentTextChanged.connect(self.render_orders_table)
+
+        btn_reset_filters = QPushButton("Скинути фільтри")
+        btn_reset_filters.clicked.connect(self.reset_order_filters)
+
+        self.orders_count_lbl = QLabel("")
+        self.orders_count_lbl.setStyleSheet("color: #a1a1aa;")
+
+        filter_bar = QHBoxLayout()
+        filter_bar.addWidget(self.search_edit, 1)
+        filter_bar.addWidget(self.status_filter)
+        filter_bar.addWidget(self.delivery_filter)
+        filter_bar.addWidget(btn_reset_filters)
+        filter_bar.addWidget(self.orders_count_lbl)
+        layout.addLayout(filter_bar)
 
         cols = [
             "ID",
@@ -987,6 +1006,20 @@ class DropCrmWindow(QMainWindow):
         bar.addStretch()
         layout.addLayout(bar)
 
+        self.product_search_edit = QLineEdit()
+        self.product_search_edit.setPlaceholderText("Пошук: артикул, назва, примітка...")
+        self.product_search_edit.setClearButtonEnabled(True)
+        self.product_search_edit.setMinimumWidth(320)
+        self.product_search_edit.textChanged.connect(self.render_products_table)
+
+        self.products_count_lbl = QLabel("")
+        self.products_count_lbl.setStyleSheet("color: #a1a1aa;")
+
+        product_filter_bar = QHBoxLayout()
+        product_filter_bar.addWidget(self.product_search_edit, 1)
+        product_filter_bar.addWidget(self.products_count_lbl)
+        layout.addLayout(product_filter_bar)
+
         cols = ["ID", "Артикул (dropt)", "Назва товару", "Ціна дропа", "Ціна OLX", "Чиста маржа (OLX Дост.)", "Примітка"]
         self.products_table = QTableWidget(0, len(cols))
         self.products_table.setHorizontalHeaderLabels(cols)
@@ -1026,6 +1059,20 @@ class DropCrmWindow(QMainWindow):
         bar.addStretch()
         bar.addWidget(self.total_expenses_lbl)
         layout.addLayout(bar)
+
+        self.expense_search_edit = QLineEdit()
+        self.expense_search_edit.setPlaceholderText("Пошук: категорія, коментар, дата, сума...")
+        self.expense_search_edit.setClearButtonEnabled(True)
+        self.expense_search_edit.setMinimumWidth(320)
+        self.expense_search_edit.textChanged.connect(self.render_expenses_table)
+
+        self.expenses_count_lbl = QLabel("")
+        self.expenses_count_lbl.setStyleSheet("color: #a1a1aa;")
+
+        expense_filter_bar = QHBoxLayout()
+        expense_filter_bar.addWidget(self.expense_search_edit, 1)
+        expense_filter_bar.addWidget(self.expenses_count_lbl)
+        layout.addLayout(expense_filter_bar)
 
         cols = ["ID", "Дата", "Категорія витрат", "Сума", "Коментар"]
         self.expenses_table = QTableWidget(0, len(cols))
@@ -1103,8 +1150,14 @@ class DropCrmWindow(QMainWindow):
             )
 
     def render_products_table(self) -> None:
-        self.products_table.setRowCount(len(self.all_products))
-        for r_idx, row in enumerate(self.all_products):
+        rows = [
+            p
+            for p in self.all_products
+            if matches_query(self.product_search_edit.text(), p.get("id"), p.get("sku"), p.get("name"), p.get("notes"))
+        ]
+        self.products_count_lbl.setText(f"Показано {len(rows)} з {len(self.all_products)}")
+        self.products_table.setRowCount(len(rows))
+        for r_idx, row in enumerate(rows):
             sell_p = float(row["sell_price"])
             drop_p = float(row["drop_price"])
             fee = calc_olx_fee(sell_p, "OLX Доставка", self.tariffs)
@@ -1180,28 +1233,41 @@ class DropCrmWindow(QMainWindow):
             except Exception as exc:
                 self._show_db_error("видалення товару", exc)
 
+    def reset_order_filters(self) -> None:
+        for w in (self.search_edit, self.status_filter, self.delivery_filter):
+            w.blockSignals(True)
+        self.search_edit.clear()
+        self.status_filter.setCurrentIndex(0)
+        self.delivery_filter.setCurrentIndex(0)
+        for w in (self.search_edit, self.status_filter, self.delivery_filter):
+            w.blockSignals(False)
+        self.render_orders_table()
+
     def render_orders_table(self) -> None:
         status_f = self.status_filter.currentText()
-        search_q = self.search_edit.text().strip().lower()
+        delivery_f = self.delivery_filter.currentText()
+        search_q = self.search_edit.text()
 
         rows = []
         for o in self.all_orders:
             if status_f != "Усі статуси" and o["status"] != status_f:
                 continue
-            if search_q:
-                hay = " ".join(
-                    [
-                        str(o.get("product_name", "")),
-                        str(o.get("sku", "")),
-                        str(o.get("ttn", "")),
-                        str(o.get("client_info", "")),
-                        str(o.get("drop_order_id", "")),
-                    ]
-                ).lower()
-                if search_q not in hay:
-                    continue
+            if delivery_f != "Усі типи угод" and o["delivery_type"] != delivery_f:
+                continue
+            if not matches_query(
+                search_q,
+                o.get("id"),
+                o.get("product_name"),
+                o.get("sku"),
+                o.get("ttn"),
+                o.get("client_info"),
+                o.get("drop_order_id"),
+                o.get("notes"),
+            ):
+                continue
             rows.append(o)
 
+        self.orders_count_lbl.setText(f"Показано {len(rows)} з {len(self.all_orders)}")
         self.orders_table.setRowCount(len(rows))
         status_colors = {
             "Нове (очікує ТТН/аванс)": "#38bdf8",
@@ -1392,8 +1458,26 @@ class DropCrmWindow(QMainWindow):
         QMessageBox.information(self, "Експорт", f"Збережено {len(self.all_orders)} записів у:\n{path}")
 
     def render_expenses_table(self) -> None:
-        self.expenses_table.setRowCount(len(self.all_expenses))
-        for r_idx, row in enumerate(self.all_expenses):
+        query = self.expense_search_edit.text()
+        rows = [
+            e
+            for e in self.all_expenses
+            if matches_query(
+                query,
+                e.get("id"),
+                e.get("created_at"),
+                e.get("category"),
+                f"{float(e['amount']):.2f}",
+                e.get("description"),
+            )
+        ]
+        count_text = f"Показано {len(rows)} з {len(self.all_expenses)}"
+        if query.strip():
+            count_text += f" · на суму {sum(float(e['amount']) for e in rows):.2f} грн"
+        self.expenses_count_lbl.setText(count_text)
+
+        self.expenses_table.setRowCount(len(rows))
+        for r_idx, row in enumerate(rows):
             amt = float(row["amount"])
             vals = [str(row["id"]), str(row["created_at"]), str(row["category"]), f"{amt:.2f} грн", str(row["description"])]
             for c_idx, val in enumerate(vals):

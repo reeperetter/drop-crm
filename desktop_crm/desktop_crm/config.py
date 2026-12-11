@@ -9,12 +9,30 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_SCHEMA = "drop_crm"
+from desktop_crm.crm_logic import DEFAULT_SCHEMA, is_valid_schema, normalize_dsn, sanitize_schema
+
+__all__ = [
+    "CONFIG_FILENAME",
+    "DEFAULT_SCHEMA",
+    "DEFAULT_TARIFFS",
+    "DbSettings",
+    "Tariffs",
+    "config_dir",
+    "config_path",
+    "is_valid_schema",
+    "load_settings",
+    "load_tariffs",
+    "normalize_dsn",
+    "sanitize_schema",
+    "save_settings",
+    "save_tariffs",
+    "sanitize_tariffs",
+]
+
 CONFIG_FILENAME = "db_config.json"
 
 
@@ -41,22 +59,6 @@ _TARIFF_MAX = {
     "prepayment": 1_000_000.0,
     "monthly_limit": 1_000_000_000.0,
 }
-
-
-def normalize_dsn(raw: str | None) -> str:
-    url = (raw or "").strip()
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://") :]
-    return url
-
-
-def is_valid_schema(raw: str | None) -> bool:
-    return re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", (raw or "").strip()) is not None
-
-
-def sanitize_schema(raw: str | None) -> str:
-    s = (raw or DEFAULT_SCHEMA).strip()
-    return s if is_valid_schema(s) else DEFAULT_SCHEMA
 
 
 def config_dir() -> Path:

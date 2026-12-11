@@ -13,6 +13,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify shared logic is in sync
+        run: python3 tools/sync_shared.py --check
+
       - name: Setup Java (JDK 17)
         uses: actions/setup-java@v4
         with:

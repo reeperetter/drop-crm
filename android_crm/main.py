@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import ssl
 from datetime import date, datetime
 from pathlib import Path
@@ -9,6 +8,19 @@ from urllib.parse import parse_qs, unquote, urlparse
 import flet as ft
 import pg8000.dbapi
 from dotenv import load_dotenv
+
+from crm_logic import (
+    DELIVERY_TYPES,
+    ORDER_STATUSES,
+    PERIOD_MODES,
+    calc_olx_fee,
+    calc_order_profit,
+    in_period,
+    normalize_dsn,
+    parse_filter_date,
+    parse_record_date,
+    sanitize_schema,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -27,42 +39,6 @@ def _resolve_config_dir() -> Path:
 CONFIG_DIR = _resolve_config_dir()
 CONFIG_FILE = CONFIG_DIR / "db_config.json"
 LEGACY_CONFIG_FILE = BASE_DIR / "aiven_config.json"
-
-ORDER_STATUSES = [
-    "Нове (очікує ТТН/аванс)",
-    "Передано дропу",
-    "У дорозі",
-    "Отримано (чекаємо виплату)",
-    "Закрито (маржу виплачено)",
-    "Повернення / Відмова",
-]
-
-DELIVERY_TYPES = [
-    "OLX Доставка",
-    "Післяплата (аванс 150 грн)",
-    "Повна передоплата",
-]
-
-PERIOD_MODES = [
-    "За весь час",
-    "За поточний місяць",
-    "За поточний квартал",
-    "За поточний рік",
-    "За обрані дати",
-]
-
-
-def normalize_dsn(raw_url: str) -> str:
-    url = (raw_url or "").strip()
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://") :]
-    return url
-
-
-def sanitize_schema(raw_schema: str) -> str:
-    s = (raw_schema or "drop_crm").strip()
-    return s if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s) else "drop_crm"
-
 
 def _load_saved_config() -> tuple[str, str]:
     default_dsn = os.getenv("DATABASE_URL", "")
@@ -102,73 +78,6 @@ def format_db_error(exc: Exception) -> str:
             f"вимкнути змінною PG_SSL_VERIFY=false. Деталі: {raw}"
         )
     return f"Помилка БД: {raw}"
-
-
-def calc_olx_fee(sell_price: float, delivery_type: str) -> float:
-    if delivery_type == "OLX Доставка" and sell_price > 0:
-        return round(sell_price * 0.02 + 20.0, 2)
-    return 0.0
-
-
-def calc_order_profit(
-    status: str,
-    delivery_type: str,
-    qty: int,
-    drop_price: float,
-    sell_price: float,
-    olx_fee: float,
-    prepayment: float,
-    return_loss: float,
-) -> float:
-    if status == "Повернення / Відмова":
-        if delivery_type == "OLX Доставка":
-            return 0.0
-        return round(prepayment - return_loss, 2)
-    return round((sell_price - drop_price) * qty - olx_fee, 2)
-
-
-def parse_record_date(created_at: str) -> date | None:
-    raw = str(created_at or "").strip()
-    if len(raw) >= 10:
-        try:
-            return datetime.strptime(raw[:10], "%Y-%m-%d").date()
-        except ValueError:
-            return None
-    return None
-
-
-def parse_filter_date(raw_val: str) -> date | None:
-    s = (raw_val or "").strip()
-    if not s:
-        return None
-    try:
-        return datetime.strptime(s[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
-
-def in_period(created_at: str, mode: str, custom_from: date | None = None, custom_to: date | None = None) -> bool:
-    if mode == "За весь час":
-        return True
-    rec_d = parse_record_date(created_at)
-    if rec_d is None:
-        return False
-    today = date.today()
-    if mode == "За поточний місяць":
-        start, end = date(today.year, today.month, 1), today
-    elif mode == "За поточний квартал":
-        q_month = ((today.month - 1) // 3) * 3 + 1
-        start, end = date(today.year, q_month, 1), today
-    elif mode == "За поточний рік":
-        start, end = date(today.year, 1, 1), today
-    elif mode == "За обрані дати":
-        start = custom_from or date(today.year, today.month, 1)
-        end = custom_to or today
-        if start > end:
-            start, end = end, start
-    else:
-        return True
-    return start <= rec_d <= end
 
 
 def _rows_to_dicts(cursor) -> list[dict]:

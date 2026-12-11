@@ -34,6 +34,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from desktop_crm.crm_logic import (
+    DELIVERY_TYPES,
+    ORDER_STATUSES,
+    PERIOD_MODES,
+    calc_order_profit,
+    in_bounds,
+    parse_record_date,
+    period_bounds,
+)
+from desktop_crm.crm_logic import calc_olx_fee as _calc_olx_fee
 from desktop_crm.config import (
     DEFAULT_SCHEMA,
     DEFAULT_TARIFFS,
@@ -75,30 +85,6 @@ def _resolve_icon_path() -> Path | None:
         if c.is_file():
             return c
     return None
-
-
-ORDER_STATUSES = [
-    "Нове (очікує ТТН/аванс)",
-    "Передано дропу",
-    "У дорозі",
-    "Отримано (чекаємо виплату)",
-    "Закрито (маржу виплачено)",
-    "Повернення / Відмова",
-]
-
-DELIVERY_TYPES = [
-    "OLX Доставка",
-    "Післяплата (аванс 150 грн)",
-    "Повна передоплата",
-]
-
-PERIOD_MODES = [
-    "За весь час",
-    "За поточний місяць",
-    "За поточний квартал",
-    "За поточний рік",
-    "За обрані дати",
-]
 
 
 class Database:
@@ -175,38 +161,7 @@ class Database:
 
 def calc_olx_fee(sell_price: float, delivery_type: str, tariffs: Tariffs | None = None) -> float:
     t = tariffs or DEFAULT_TARIFFS
-    if delivery_type == "OLX Доставка" and sell_price > 0:
-        return round(sell_price * (t.olx_fee_percent / 100.0) + t.olx_fee_fixed, 2)
-    return 0.0
-
-
-def calc_order_profit(
-    status: str,
-    delivery_type: str,
-    qty: int,
-    drop_price: float,
-    sell_price: float,
-    olx_fee: float,
-    prepayment: float,
-    return_loss: float,
-) -> float:
-    if status == "Повернення / Відмова":
-        if delivery_type == "OLX Доставка":
-            return 0.0
-        return round(prepayment - return_loss, 2)
-
-    gross = (sell_price - drop_price) * qty
-    return round(gross - olx_fee, 2)
-
-
-def parse_record_date(created_at: str) -> date | None:
-    raw = str(created_at or "").strip()
-    if len(raw) >= 10:
-        try:
-            return datetime.strptime(raw[:10], "%Y-%m-%d").date()
-        except ValueError:
-            return None
-    return None
+    return _calc_olx_fee(sell_price, delivery_type, t.olx_fee_percent, t.olx_fee_fixed)
 
 
 class ProductDialog(QDialog):
@@ -927,39 +882,14 @@ class DropCrmWindow(QMainWindow):
         self.update_kpis()
 
     def _get_period_bounds(self) -> tuple[date | None, date | None, str]:
-        mode = self.period_combo.currentText()
-        today = date.today()
-
-        if mode == "За весь час":
-            return None, None, "Усі записи за весь час роботи"
-
-        if mode == "За поточний місяць":
-            start = date(today.year, today.month, 1)
-            return start, today, f"{start.isoformat()} — {today.isoformat()}"
-
-        if mode == "За поточний квартал":
-            q_start_month = ((today.month - 1) // 3) * 3 + 1
-            start = date(today.year, q_start_month, 1)
-            quarter_num = (today.month - 1) // 3 + 1
-            return start, today, f"Q{quarter_num} {today.year} ({start.isoformat()} — {today.isoformat()})"
-
-        if mode == "За поточний рік":
-            start = date(today.year, 1, 1)
-            return start, today, f"{today.year} рік ({start.isoformat()} — {today.isoformat()})"
-
-        d_from = self.date_from_edit.date().toPython()
-        d_to = self.date_to_edit.date().toPython()
-        if d_from > d_to:
-            d_from, d_to = d_to, d_from
-        return d_from, d_to, f"{d_from.isoformat()} — {d_to.isoformat()}"
+        return period_bounds(
+            self.period_combo.currentText(),
+            self.date_from_edit.date().toPython(),
+            self.date_to_edit.date().toPython(),
+        )
 
     def _in_period(self, created_at: str, start: date | None, end: date | None) -> bool:
-        if start is None or end is None:
-            return True
-        rec_date = parse_record_date(created_at)
-        if rec_date is None:
-            return False
-        return start <= rec_date <= end
+        return in_bounds(created_at, start, end)
 
     def _build_orders_tab(self) -> None:
         tab = QWidget()

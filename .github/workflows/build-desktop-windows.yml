@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Мітка версії для архіву (опціонально)"
+        description: "Мітка версії в назві файлу (опціонально)"
         required: false
         default: "dev"
         type: string
@@ -58,7 +58,9 @@ jobs:
             @iconArgs `
             desktop_crm/desktop_crm/__main__.py
 
-      - name: Package release archive
+      # Один .exe завантажуємо як є (archive: false), без обгортки в zip.
+      - name: Prepare release file
+        id: package
         shell: pwsh
         env:
           TAG_INPUT: ${{ inputs.tag }}
@@ -67,14 +69,13 @@ jobs:
           if ($ver -notmatch '^[A-Za-z0-9._-]+$') {
             throw "Некоректна мітка версії: допустимі лише літери, цифри, '.', '_' та '-'."
           }
-          New-Item -ItemType Directory -Force -Path release_windows | Out-Null
-          Copy-Item dist\drop-crm-windows.exe release_windows\
-          if (Test-Path .env.example) { Copy-Item .env.example release_windows\ }
-          Compress-Archive -Path release_windows\* -DestinationPath "drop-crm-windows-$ver.zip" -Force
+          $file = "drop-crm-windows-$ver.exe"
+          Copy-Item dist\drop-crm-windows.exe $file
+          "file=$file" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v7
         with:
-          name: drop-crm-desktop-windows
-          path: drop-crm-windows-*.zip
+          path: ${{ steps.package.outputs.file }}
+          archive: false
           if-no-files-found: error

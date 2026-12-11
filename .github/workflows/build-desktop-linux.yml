@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Мітка версії для архіву (опціонально)"
+        description: "Мітка версії в назві файлу (опціонально)"
         required: false
         default: "dev"
         type: string
@@ -64,7 +64,10 @@ jobs:
             cp .env.example dist/drop-crm-linux/
           fi
 
+      # tar.gz зберігає права виконання (run.sh, drop-crm-linux). Завантажуємо його як є,
+      # без додаткового zip (archive: false), щоб не було подвійного архівування.
       - name: Package release archive
+        id: package
         env:
           TAG_INPUT: ${{ inputs.tag }}
         run: |
@@ -73,11 +76,13 @@ jobs:
             echo "Некоректна мітка версії: допустимі лише літери, цифри, '.', '_' та '-'." >&2
             exit 1
           fi
-          tar -czf "drop-crm-linux-${VER}.tar.gz" -C dist drop-crm-linux
+          FILE="drop-crm-linux-${VER}.tar.gz"
+          tar -czf "$FILE" -C dist drop-crm-linux
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Linux build
+        uses: actions/upload-artifact@v7
         with:
-          name: drop-crm-desktop-linux
-          path: drop-crm-linux-*.tar.gz
+          path: ${{ steps.package.outputs.file }}
+          archive: false
           if-no-files-found: error
